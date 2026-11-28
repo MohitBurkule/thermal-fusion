@@ -145,13 +145,13 @@ data class PhoneGeometry(
         val GENERIC = PhoneGeometry("Generic phone", 80f, camToThermalDownMm = 140f, camToThermalRightMm = 0f)
 
         /**
-         * Measured on a real Pixel 10 Pro XL + HT-203U (in-app calibration at 1.5 m, 2026-11-28): the thermal view
-         * covers ~65% of the main camera's width, offset right/down, rotated one quarter turn. Used as the default
-         * on that model instead of the spec-derived estimate above.
+         * Fitted for Pixel 10 Pro XL + HT-203U from a hot-mug distance sweep plus annotated scenes (185 point pairs,
+         * 0.9–4 m, depths from the same on-device depth model): median error 3.0% of the frame vs 6.3% for the
+         * earlier hand alignment (far objects 2.3% vs 10.6%). Used as the default on that model.
          */
         val PIXEL_10_PRO_XL_MEASURED = Alignment(
-            cx = 0.4696f, cy = 0.6098f, widthFrac = 0.6548f, rotationDeg = 2.25f, quarterTurns = 1, mirror = false,
-            parX = 0.01438f, parY = 0.10785f,
+            cx = 0.5049f, cy = 0.4474f, widthFrac = 0.6194f, rotationDeg = 0.165f,
+            quarterTurns = 1, mirror = false, parX = -0.0136f, parY = 0.2803f,
         )
 
         fun defaultForThisPhone(): Alignment =
@@ -166,10 +166,14 @@ data class PhoneGeometry(
 
 /** Per-phone-model persistence: calibration is shared by every unit of the same model. */
 class AlignmentStore(ctx: Context) {
+    companion object { const val CAL_VERSION = 2 }
     private val prefs = ctx.getSharedPreferences("alignment", Context.MODE_PRIVATE)
     private val key = "model:" + Build.MANUFACTURER + "/" + Build.MODEL
 
     fun load(): Alignment {
+        if (prefs.getInt("calVersion", 1) < CAL_VERSION) {           // one-time upgrade to the fitted calibration
+            prefs.edit().remove(key).putInt("calVersion", CAL_VERSION).apply()
+        }
         val base = prefs.getString(key, null)?.let { runCatching { Alignment.fromJson(JSONObject(it)) }.getOrNull() }
             ?: PhoneGeometry.defaultForThisPhone()
         val sc = prefs.getString("$key:stereo", null)?.let { runCatching { StereoCal.parse(it) }.getOrNull() }
