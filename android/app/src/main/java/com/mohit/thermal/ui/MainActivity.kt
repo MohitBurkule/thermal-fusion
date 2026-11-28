@@ -560,6 +560,7 @@ fun ThermalScreen(thermal: ThermalController) {
                 }
                 Text("Depth model: $depthStatus" + (if (depthStatus == "ready") " · ${depthEst.backend} ${depthEst.lastMs} ms/frame" else "") +
                      (if (depthStatus == "ready") " · hidden ${(warp.hiddenFraction * 100).roundToInt()}%" else ""))
+                if (depthEst.backendErrors.isNotEmpty()) Text("Accelerators unavailable: ${depthEst.backendErrors}", fontSize = 11.sp)
                 Text(camInfo?.let { ci ->
                     if (ci.valid) "Phone camera ${ci.cameraId}: factory calibration fx %.0f fy %.0f cx %.0f cy %.0f (active %dx%d)%s".format(
                         ci.intrinsics!![0], ci.intrinsics[1], ci.intrinsics[2], ci.intrinsics[3], ci.activeW, ci.activeH,

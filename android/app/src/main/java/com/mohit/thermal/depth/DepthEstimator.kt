@@ -36,6 +36,7 @@ class DepthEstimator(private val ctx: Context) {
     val progress = MutableStateFlow(0f)
     @Volatile var lastMs = 0L; private set
     @Volatile var backend = ""; private set
+    @Volatile var backendErrors = ""; private set
 
     private val modelFile = File(ctx.filesDir, "da2_metric_280x378.onnx")
     private var env: OrtEnvironment? = null
@@ -52,21 +53,24 @@ class DepthEstimator(private val ctx: Context) {
                 if (!isDownloaded()) download()
                 val e = OrtEnvironment.getEnvironment()
                 val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-                // Prefer the XNNPACK execution provider (ARM-optimised); fall back to the default CPU provider.
-                session = try {
-                    val o = OrtSession.SessionOptions().apply {
-                        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                        setIntraOpNumThreads(1)                              // XNNPACK manages its own pool
-                        addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                    }
-                    e.createSession(modelFile.absolutePath, o).also { backend = "XNNPACK×$threads" }
-                } catch (t: Throwable) {
-                    Log.w(TAG, "XNNPACK unavailable, default CPU", t)
-                    val o = OrtSession.SessionOptions().apply {
-                        setIntraOpNumThreads(threads); setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    }
-                    e.createSession(modelFile.absolutePath, o).also { backend = "CPU×$threads" }
+                // Try accelerators in order; record why each one failed so Settings can show it.
+                val errs = mutableListOf<String>()
+                fun opts(f: OrtSession.SessionOptions.() -> Unit) = OrtSession.SessionOptions().apply {
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT); f()
                 }
+                session = runCatching {
+                    e.createSession(modelFile.absolutePath, opts {
+                        setIntraOpNumThreads(threads)
+                        addNnapi(java.util.EnumSet.of(ai.onnxruntime.providers.NNAPIFlags.USE_FP16))
+                    }).also { backend = "NNAPI(fp16)" }
+                }.onFailure { errs += "NNAPI: ${it.message?.take(80)}" }.getOrNull()
+                    ?: runCatching {
+                        e.createSession(modelFile.absolutePath, opts {
+                            setIntraOpNumThreads(1); addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                        }).also { backend = "XNNPACK×$threads" }
+                    }.onFailure { errs += "XNNPACK: ${it.message?.take(80)}" }.getOrNull()
+                    ?: e.createSession(modelFile.absolutePath, opts { setIntraOpNumThreads(threads) }).also { backend = "CPU×$threads" }
+                backendErrors = errs.joinToString("; ")
                 env = e
                 status.value = "ready"
             } catch (t: Throwable) {
