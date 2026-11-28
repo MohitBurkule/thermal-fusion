@@ -14,3 +14,4 @@ android/local.properties
 dataset/
 captures/
 *.npy
+__pycache__/
