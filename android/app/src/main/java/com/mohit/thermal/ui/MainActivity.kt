@@ -559,7 +559,7 @@ fun ThermalScreen(thermal: ThermalController) {
                     Spacer(Modifier.width(8.dp))
                     Text("Show areas hidden from the thermal camera (hatched)")
                 }
-                Text("Depth model: $depthStatus" + (if (depthStatus == "ready") " · ${depthEst.backend} ${depthEst.lastMs} ms/frame" else "") +
+                Text("Depth model: $depthStatus" + (if (depthStatus == "ready") " · ${depthEst.backend} · ${depthEst.lastMs} ms/frame (scale refresh ${depthEst.anchorMs} ms every 2 s)" else "") +
                      (if (depthStatus == "ready") " · hidden ${(warp.hiddenFraction * 100).roundToInt()}%" else ""))
                 if (depthEst.backendErrors.isNotEmpty()) Text("Accelerators unavailable: ${depthEst.backendErrors}", fontSize = 11.sp)
                 Text(camInfo?.let { ci ->
