@@ -92,6 +92,7 @@ import com.mohit.thermal.align.Alignment
 import com.mohit.thermal.align.AlignmentStore
 import com.mohit.thermal.align.AutoAlign
 import com.mohit.thermal.capture.MediaSaver
+import com.mohit.thermal.capture.CameraIntrinsics
 import com.mohit.thermal.depth.DepthEstimator
 import com.mohit.thermal.depth.DepthWarp
 import com.mohit.thermal.capture.ThermalStreamWriter
@@ -162,6 +163,7 @@ fun ThermalScreen(thermal: ThermalController) {
     var depthOn by remember { mutableStateOf(prefs.getBoolean("depth", true)) }
     var showHidden by remember { mutableStateOf(prefs.getBoolean("showHidden", false)) }
     val depthEst = remember { DepthEstimator(ctx.applicationContext) }
+    val camInfo = remember { CameraIntrinsics.read(ctx) }
     val depthStatus by depthEst.status.collectAsState()
     val depthProgress by depthEst.progress.collectAsState()
     val depthMap = remember { java.util.concurrent.atomic.AtomicReference<FloatArray?>(null) }
@@ -352,6 +354,7 @@ fun ThermalScreen(thermal: ThermalController) {
                         .put("rgb_sensor_ts_boottime_ns", sensorNs).put("thermal_ts_mono_ns", f.timestampNs)
                         .put("sync_error_ms", (f.timestampNs - monoNs) / 1e6)
                         .put("phone", android.os.Build.MODEL)
+                        .put("camera_calibration", camInfo?.toJson() ?: JSONObject())
                     ThermalStreamWriter(MediaSaver.newRaw(ctx, "${n}_thermal.tfr", dir).second, 256, 192, meta).use { it.write(f.timestampNs, f.celsius) }
                     pairCount++
                 } catch (e: Exception) { toast(ctx, "Pair save failed: ${e.message}") }
@@ -557,6 +560,12 @@ fun ThermalScreen(thermal: ThermalController) {
                 }
                 Text("Depth model: $depthStatus" + (if (depthStatus == "ready") " · ${depthEst.backend} ${depthEst.lastMs} ms/frame" else "") +
                      (if (depthStatus == "ready") " · hidden ${(warp.hiddenFraction * 100).roundToInt()}%" else ""))
+                Text(camInfo?.let { ci ->
+                    if (ci.valid) "Phone camera ${ci.cameraId}: factory calibration fx %.0f fy %.0f cx %.0f cy %.0f (active %dx%d)%s".format(
+                        ci.intrinsics!![0], ci.intrinsics[1], ci.intrinsics[2], ci.intrinsics[3], ci.activeW, ci.activeH,
+                        ci.distortion?.let { d -> ", distortion k1 %.3f".format(d[0]) } ?: "")
+                    else "Phone camera ${ci.cameraId}: no factory calibration reported (focal ${ci.focalMm} mm)"
+                } ?: "Phone camera: unavailable", fontSize = 12.sp)
                 UpdateCard(always = true)
             }
         },
