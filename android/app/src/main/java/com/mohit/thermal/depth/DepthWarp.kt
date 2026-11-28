@@ -23,8 +23,9 @@ class DepthWarp(val outW: Int = 270, val outH: Int = 360) {
 
     /**
      * @param celsius oriented thermal frame tw x th
-     * @param depth relative inverse depth, DepthEstimator.SIZE² over the whole camera frame (null = flat at [distM])
-     * @param distM scene distance the median depth is mapped to (slider / Auto)
+     * @param depth metric depth in metres, DepthEstimator.H rows x W cols over the whole camera frame
+     *              (null = flat scene at [distM], i.e. the old single-distance behaviour)
+     * @param distM scene distance used when there is no depth map
      */
     fun render(celsius: FloatArray, tw: Int, th: Int, lo: Float, hi: Float, palette: Palette,
                depth: FloatArray?, align: Alignment, distM: Float, showHidden: Boolean): Bitmap {
@@ -33,20 +34,13 @@ class DepthWarp(val outW: Int = 270, val outH: Int = 360) {
         val m = FloatArray(9); inv.getValues(m)
         val parX = align.parX * outW; val parY = align.parY * outH
         val baseW = if (distM.isInfinite() || distM <= 0f) 0f else 1f / distM
-        // scale relative inverse depth so its median maps to 1/distM
-        var med = 1f
-        if (depth != null) {
-            val s = FloatArray(1024); val step = depth.size / s.size
-            for (i in s.indices) s[i] = depth[i * step]
-            s.sort(); med = s[s.size / 2].coerceAtLeast(1e-3f)
-        }
-        val n = DepthEstimator.SIZE
+        val dw = DepthEstimator.W; val dh = DepthEstimator.H
         val zbuf = FloatArray(tw * th)          // max inverse depth (= nearest) landing on each thermal pixel
         for (y in 0 until outH) {
-            val dy = ((y + 0.5f) / outH * n).toInt().coerceIn(0, n - 1) * n
+            val dy = ((y + 0.5f) / outH * dh).toInt().coerceIn(0, dh - 1) * dw
             for (x in 0 until outW) {
                 val i = y * outW + x
-                val w = if (depth != null) (depth[dy + ((x + 0.5f) / outW * n).toInt().coerceIn(0, n - 1)] / med) * baseW else baseW
+                val w = if (depth != null) 1f / depth[dy + ((x + 0.5f) / outW * dw).toInt().coerceIn(0, dw - 1)].coerceAtLeast(0.15f) else baseW
                 val px = x + 0.5f - parX * w; val py = y + 0.5f - parY * w
                 val qx = m[0] * px + m[1] * py + m[2]; val qy = m[3] * px + m[4] * py + m[5]
                 qxs[i] = qx; qys[i] = qy; ws[i] = w

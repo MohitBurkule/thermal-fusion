@@ -1,123 +1,115 @@
 package com.mohit.thermal.depth
 
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
-import org.tensorflow.lite.Interpreter
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.zip.ZipInputStream
+import java.nio.FloatBuffer
 import kotlin.concurrent.thread
 
 /**
- * Monocular depth on the phone: Qualcomm AI Hub's LiteRT export of Depth-Anything-V2 (MIT licence).
- * Input 1x518x518x3 RGB float 0..1, output 1x518x518x1 RELATIVE inverse depth (bigger = nearer; scale/offset
- * unknown per frame). Parallax is linear in 1/Z, so we use it as  1/Z ≈ (d / median d) · (1 / sceneDistance).
- * The model (~99 MB) is downloaded once into app storage, not shipped in the APK.
+ * Monocular METRIC depth on the phone: Depth-Anything-V2 Metric-Indoor-Small (Apache-2.0), exported to ONNX at
+ * 280x378 (portrait 3:4, ~8x cheaper than 518x518). Output is depth in metres (378 rows x 280 cols).
+ * The low-res export reads ~1.3x farther than the full-res model the calibration was built with → [SCALE].
+ * The model (~99 MB) is downloaded once from the repo's `models-1` release, not shipped in the APK.
  */
 class DepthEstimator(private val ctx: Context) {
     companion object {
-        const val SIZE = 518
+        const val W = 280
+        const val H = 378
+        const val SCALE = 0.77f
         private const val TAG = "Depth"
-        private const val URL_ZIP = "https://qaihub-public-assets.s3.us-west-2.amazonaws.com/qai-hub-models/models/" +
-            "depth_anything_v2/releases/v0.67.0/depth_anything_v2-tflite-float.zip"
+        private const val URL_MODEL =
+            "https://github.com/MohitBurkule/thermal-fusion/releases/download/models-1/da2_metric_indoor_small_280x378.onnx"
+        private val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
+        private val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
     }
 
     /** "missing" | "downloading" | "ready" | "error: …" ; progress 0..1 while downloading. */
     val status = MutableStateFlow("missing")
     val progress = MutableStateFlow(0f)
     @Volatile var lastMs = 0L; private set
-    /** "GPU" or "CPU" once loaded. */
     @Volatile var backend = ""; private set
 
-    private val modelFile = File(ctx.filesDir, "depth_anything_v2.tflite")
-    private var interp: Interpreter? = null
-    private val input = ByteBuffer.allocateDirect(SIZE * SIZE * 3 * 4).order(ByteOrder.nativeOrder())
-    private val output = ByteBuffer.allocateDirect(SIZE * SIZE * 4).order(ByteOrder.nativeOrder())
-    private val px = IntArray(SIZE * SIZE)
+    private val modelFile = File(ctx.filesDir, "da2_metric_280x378.onnx")
+    private var env: OrtEnvironment? = null
+    private var session: OrtSession? = null
+    private val chw = FloatArray(3 * W * H)
+    private val px = IntArray(W * H)
 
     fun isDownloaded() = modelFile.exists() && modelFile.length() > 50_000_000
 
-    /** Loads the model, downloading it first if needed (background thread). */
     fun prepare() {
-        if (status.value == "downloading" || interp != null) return
+        if (status.value == "downloading" || session != null) return
         thread(name = "depth-prepare") {
             try {
                 if (!isDownloaded()) download()
-                interp = tryGpu() ?: Interpreter(modelFile, Interpreter.Options().apply { setNumThreads(4); setUseXNNPACK(true) })
-                    .also { backend = "CPU" }
+                val e = OrtEnvironment.getEnvironment()
+                val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+                val opts = OrtSession.SessionOptions().apply {
+                    setIntraOpNumThreads(threads)
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                }
+                env = e; session = e.createSession(modelFile.absolutePath, opts)
+                backend = "CPU×$threads"
                 status.value = "ready"
-            } catch (e: Exception) {
-                Log.e(TAG, "prepare failed", e)
-                status.value = "error: ${e.message}"
+            } catch (t: Throwable) {
+                Log.e(TAG, "prepare failed", t)
+                status.value = "error: ${t.message}"
             }
         }
-    }
-
-    /** GPU delegate (much faster on Pixel); null if unsupported → caller falls back to CPU. */
-    private fun tryGpu(): Interpreter? = try {
-        val compat = org.tensorflow.lite.gpu.CompatibilityList()
-        if (!compat.isDelegateSupportedOnThisDevice) null else {
-            val gpuOpts = compat.bestOptionsForThisDevice.apply { setPrecisionLossAllowed(true) }   // fp16 math
-            Interpreter(modelFile, Interpreter.Options().addDelegate(org.tensorflow.lite.gpu.GpuDelegate(gpuOpts)))
-                .also { backend = "GPU" }
-        }
-    } catch (e: Throwable) {
-        Log.w(TAG, "GPU delegate unavailable, using CPU", e); null
     }
 
     private fun download() {
         status.value = "downloading"; progress.value = 0f
         val tmp = File(ctx.filesDir, "depth.tmp")
-        val c = URL(URL_ZIP).openConnection() as HttpURLConnection
-        c.connectTimeout = 20000; c.readTimeout = 60000
+        var c = URL(URL_MODEL).openConnection() as HttpURLConnection
+        c.instanceFollowRedirects = true; c.connectTimeout = 20000; c.readTimeout = 60000
         if (c.responseCode !in 200..299) throw IllegalStateException("HTTP ${c.responseCode}")
         val total = c.contentLengthLong
-        ZipInputStream(c.inputStream.buffered(1 shl 16)).use { zip ->
-            var read = 0L
-            while (true) {
-                val e = zip.nextEntry ?: break
-                if (!e.name.endsWith(".tflite")) continue
-                tmp.outputStream().use { out ->
-                    val buf = ByteArray(1 shl 16)
-                    while (true) {
-                        val n = zip.read(buf); if (n < 0) break
-                        out.write(buf, 0, n); read += n
-                        if (total > 0) progress.value = (read.toFloat() / (total * 1.08f)).coerceAtMost(0.99f)
-                    }
+        c.inputStream.use { inp ->
+            tmp.outputStream().use { out ->
+                val buf = ByteArray(1 shl 16); var read = 0L
+                while (true) {
+                    val n = inp.read(buf); if (n < 0) break
+                    out.write(buf, 0, n); read += n
+                    if (total > 0) progress.value = (read.toFloat() / total).coerceAtMost(0.99f)
                 }
-                break
             }
         }
         if (tmp.length() < 50_000_000) { tmp.delete(); throw IllegalStateException("model download incomplete") }
+        File(ctx.filesDir, "depth_anything_v2.tflite").delete()     // old Qualcomm model, no longer used
         tmp.renameTo(modelFile); progress.value = 1f
     }
 
-    /**
-     * Relative inverse depth for an upright (portrait) camera frame. Returns SIZE*SIZE floats (row-major,
-     * covering the whole frame), or null if the model isn't ready.
-     */
+    /** Metric depth (metres, already scaled by [SCALE]) for an upright portrait frame: H rows x W cols, or null. */
     @Synchronized fun estimate(frame: Bitmap): FloatArray? {
-        val it = interp ?: return null
+        val s = session ?: return null; val e = env ?: return null
         val t0 = System.nanoTime()
-        val b = if (frame.width == SIZE && frame.height == SIZE) frame else Bitmap.createScaledBitmap(frame, SIZE, SIZE, true)
-        b.getPixels(px, 0, SIZE, 0, 0, SIZE, SIZE)
-        input.rewind()
-        for (p in px) {
-            input.putFloat(((p shr 16) and 0xFF) / 255f)
-            input.putFloat(((p shr 8) and 0xFF) / 255f)
-            input.putFloat((p and 0xFF) / 255f)
+        val b = if (frame.width == W && frame.height == H) frame else Bitmap.createScaledBitmap(frame, W, H, true)
+        b.getPixels(px, 0, W, 0, 0, W, H)
+        val plane = W * H
+        for (i in 0 until plane) {
+            val p = px[i]
+            chw[i] = (((p shr 16) and 0xFF) / 255f - MEAN[0]) / STD[0]
+            chw[plane + i] = (((p shr 8) and 0xFF) / 255f - MEAN[1]) / STD[1]
+            chw[2 * plane + i] = ((p and 0xFF) / 255f - MEAN[2]) / STD[2]
         }
-        input.rewind(); output.rewind()
-        it.run(input, output)
-        output.rewind()
-        val d = FloatArray(SIZE * SIZE)
-        output.asFloatBuffer().get(d)
-        lastMs = (System.nanoTime() - t0) / 1_000_000
-        return d
+        OnnxTensor.createTensor(e, FloatBuffer.wrap(chw), longArrayOf(1, 3, H.toLong(), W.toLong())).use { input ->
+            s.run(mapOf("image" to input)).use { out ->
+                @Suppress("UNCHECKED_CAST")
+                val arr = (out[0].value as Array<Array<FloatArray>>)[0]
+                val d = FloatArray(plane)
+                for (y in 0 until H) for (x in 0 until W) d[y * W + x] = arr[y][x] * SCALE
+                lastMs = (System.nanoTime() - t0) / 1_000_000
+                return d
+            }
+        }
     }
 }
