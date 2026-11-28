@@ -52,12 +52,22 @@ class DepthEstimator(private val ctx: Context) {
                 if (!isDownloaded()) download()
                 val e = OrtEnvironment.getEnvironment()
                 val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-                val opts = OrtSession.SessionOptions().apply {
-                    setIntraOpNumThreads(threads)
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                // Prefer the XNNPACK execution provider (ARM-optimised); fall back to the default CPU provider.
+                session = try {
+                    val o = OrtSession.SessionOptions().apply {
+                        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        setIntraOpNumThreads(1)                              // XNNPACK manages its own pool
+                        addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                    }
+                    e.createSession(modelFile.absolutePath, o).also { backend = "XNNPACK×$threads" }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "XNNPACK unavailable, default CPU", t)
+                    val o = OrtSession.SessionOptions().apply {
+                        setIntraOpNumThreads(threads); setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    }
+                    e.createSession(modelFile.absolutePath, o).also { backend = "CPU×$threads" }
                 }
-                env = e; session = e.createSession(modelFile.absolutePath, opts)
-                backend = "CPU×$threads"
+                env = e
                 status.value = "ready"
             } catch (t: Throwable) {
                 Log.e(TAG, "prepare failed", t)
