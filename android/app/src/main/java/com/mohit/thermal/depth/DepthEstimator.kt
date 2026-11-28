@@ -61,6 +61,8 @@ class DepthEstimator(private val ctx: Context) {
     @Volatile var anchorMs = 0L; private set
     @Volatile var startMs = 0L; private set
     @Volatile var maxFps = 10
+    /** GPU fp16 maths is faster but visibly degrades ZipDepth's output; default is full fp32 on the GPU. */
+    @Volatile var gpuFp16 = false
     @Volatile var res: Res = RESOLUTIONS[1]; private set
     /** Non-empty while a new resolution is being prepared in the background. */
     @Volatile var switching = ""; private set
@@ -95,9 +97,11 @@ class DepthEstimator(private val ctx: Context) {
     private val daFile = File(ctx.filesDir, "da2_metric_210x280.onnx")
 
     /** Select a resolution: downloads if needed, then builds its engine in the background; the current one keeps running. */
-    fun prepare(r: Res = res) {
+    fun prepare(r: Res = res, force: Boolean = false) {
         wanted = r
-        if (active?.r == r || engines[r]?.building == true) return
+        if (engines[r]?.building == true) return
+        if (active?.r == r && !force) return
+        if (force) engines.remove(r)
         thread(name = "depth-prepare-${r.tag}") {
             try {
                 val (tfl, onnx) = files(r)
@@ -193,17 +197,17 @@ class DepthEstimator(private val ctx: Context) {
                     compileBackend = bk; compileStart = System.currentTimeMillis()
                     val cache = File(ctx.cacheDir, "gpu-cache").apply { mkdirs() }
                     val o = org.tensorflow.lite.gpu.GpuDelegateFactory.Options().apply {
-                        setPrecisionLossAllowed(true)
+                        setPrecisionLossAllowed(gpuFp16)
                         setInferencePreference(org.tensorflow.lite.gpu.GpuDelegateFactory.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
                         setForceBackend(org.tensorflow.lite.gpu.GpuDelegateFactory.Options.GpuBackend.valueOf(bk))
-                        setSerializationParams(cache.absolutePath, "zipdepth-${r.tag}-$bk")
+                        setSerializationParams(cache.absolutePath, "zipdepth-${r.tag}-$bk-${if (gpuFp16) "fp16" else "fp32"}")
                     }
                     val it = org.tensorflow.lite.Interpreter(tf, org.tensorflow.lite.Interpreter.Options().addDelegate(org.tensorflow.lite.gpu.GpuDelegate(o)))
                     gIn.rewind(); gOut.rewind(); it.run(gIn, gOut)
                     compileStart = 0
                     if (stopped) { it.close(); return }
                     prefs.edit().putString(gpuKey("ok", bk, r), "ok").remove(gpuKey("fail", bk, r)).apply()
-                    tfl = it; label = "ZipDepth GPU ($bk) ${r.label} + DA2 anchor"; return
+                    tfl = it; label = "ZipDepth GPU ($bk, ${if (gpuFp16) "fp16" else "fp32"}) ${r.label} + DA2 anchor"; return
                 } catch (t: Throwable) {
                     compileStart = 0
                     Log.w(TAG, "GPU $bk ${r.tag} failed", t)

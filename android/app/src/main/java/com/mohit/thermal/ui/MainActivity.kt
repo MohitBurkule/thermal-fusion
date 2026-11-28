@@ -170,6 +170,7 @@ fun ThermalScreen(thermal: ThermalController) {
     val depthMap = remember { java.util.concurrent.atomic.AtomicReference<DepthMap?>(null) }
     var depthRes by remember { mutableStateOf(DepthEstimator.RESOLUTIONS.firstOrNull { it.tag == prefs.getString("depthRes", "288x384") } ?: DepthEstimator.RESOLUTIONS[1]) }
     var depthFps by remember { mutableStateOf(prefs.getInt("depthFps", 10)) }
+    var gpuFp16 by remember { mutableStateOf(prefs.getBoolean("gpuFp16", false)) }
     val depthVersion = remember { kotlinx.coroutines.flow.MutableStateFlow(0) }
     val depthVer by depthVersion.collectAsState()
     var depthBmp by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
@@ -177,6 +178,7 @@ fun ThermalScreen(thermal: ThermalController) {
     var warped by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(depthOn, depthRes) { if (depthOn) depthEst.prepare(depthRes) }
     LaunchedEffect(depthFps) { depthEst.maxFps = depthFps }
+    LaunchedEffect(gpuFp16) { if (depthEst.gpuFp16 != gpuFp16) { depthEst.gpuFp16 = gpuFp16; if (depthOn) depthEst.prepare(depthRes, force = true) } }
     LaunchedEffect(Unit) { depthEst.onDepth = { m -> depthMap.set(m); depthVersion.value++ } }
     val depthActive = remember { java.util.concurrent.atomic.AtomicBoolean(false) }   // read by the camera thread
     LaunchedEffect(depthOn) { depthActive.set(depthOn); if (!depthOn) depthMap.set(null) }
@@ -617,6 +619,11 @@ fun ThermalScreen(thermal: ThermalController) {
                 Text("Depth resolution (higher = sharper, slower):", fontSize = 13.sp)
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     DepthEstimator.RESOLUTIONS.forEach { r -> FilterChip(depthRes == r, { depthRes = r; prefs.edit().putString("depthRes", r.tag).apply() }, { Text(r.label, fontSize = 12.sp) }) }
+                }
+                Row(verticalAlignment = UiAlign.CenterVertically) {
+                    androidx.compose.material3.Switch(gpuFp16, { gpuFp16 = it; prefs.edit().putBoolean("gpuFp16", it).apply() })
+                    Spacer(Modifier.width(8.dp))
+                    Text("Fast GPU maths (fp16) — quicker but lower-quality depth", fontSize = 13.sp)
                 }
                 Text("Depth updates per second (lower = cooler phone):", fontSize = 13.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
