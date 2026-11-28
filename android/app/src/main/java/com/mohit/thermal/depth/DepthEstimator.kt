@@ -15,18 +15,19 @@ import kotlin.concurrent.thread
 
 /**
  * Monocular METRIC depth on the phone: Depth-Anything-V2 Metric-Indoor-Small (Apache-2.0), exported to ONNX at
- * 280x378 (portrait 3:4, ~8x cheaper than 518x518). Output is depth in metres (378 rows x 280 cols).
- * The low-res export reads ~1.3x farther than the full-res model the calibration was built with → [SCALE].
+ * 210x280 (portrait 3:4; ~1.8x faster than 280x378 with 0.98 structural agreement — lower breaks the ViT).
+ * Output is depth in metres (280 rows x 210 cols). This export reads ~1.48x farther than the full-res model the
+ * calibration was built with → [SCALE] (0.676, measured over 23 images).
  * The model (~99 MB) is downloaded once from the repo's `models-1` release, not shipped in the APK.
  */
 class DepthEstimator(private val ctx: Context) {
     companion object {
-        const val W = 280
-        const val H = 378
-        const val SCALE = 0.77f
+        const val W = 210
+        const val H = 280
+        const val SCALE = 0.676f
         private const val TAG = "Depth"
         private const val URL_MODEL =
-            "https://github.com/MohitBurkule/thermal-fusion/releases/download/models-1/da2_metric_indoor_small_280x378.onnx"
+            "https://github.com/MohitBurkule/thermal-fusion/releases/download/models-1/da2_metric_210x280.onnx"
         private val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
         private val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
     }
@@ -38,7 +39,7 @@ class DepthEstimator(private val ctx: Context) {
     @Volatile var backend = ""; private set
     @Volatile var backendErrors = ""; private set
 
-    private val modelFile = File(ctx.filesDir, "da2_metric_280x378.onnx")
+    private val modelFile = File(ctx.filesDir, "da2_metric_210x280.onnx")
     private var env: OrtEnvironment? = null
     private var session: OrtSession? = null
     private val chw = FloatArray(3 * W * H)
@@ -97,7 +98,8 @@ class DepthEstimator(private val ctx: Context) {
             }
         }
         if (tmp.length() < 50_000_000) { tmp.delete(); throw IllegalStateException("model download incomplete") }
-        File(ctx.filesDir, "depth_anything_v2.tflite").delete()     // old Qualcomm model, no longer used
+        File(ctx.filesDir, "depth_anything_v2.tflite").delete()     // older models, no longer used
+        File(ctx.filesDir, "da2_metric_280x378.onnx").delete()
         tmp.renameTo(modelFile); progress.value = 1f
     }
 
