@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -125,7 +126,19 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class ViewMode(val label: String) { FUSION("Fusion"), THERMAL("Thermal"), CAMERA("Camera") }
+enum class ViewMode(val label: String) { FUSION("Fusion"), THERMAL("Thermal"), CAMERA("Camera"), DEPTH("Depth"), CAM_DEPTH("Cam+Depth") }
+
+/** Depth map (metres, DepthEstimator.H x W) → colour bitmap: near = warm, far = cool, log scale 0.3–6 m. */
+private fun depthBitmap(d: FloatArray): android.graphics.Bitmap {
+    val w = DepthEstimator.W; val h = DepthEstimator.H
+    val lut = Palette.RAINBOW.lut
+    val lo = kotlin.math.ln(0.3f); val hi = kotlin.math.ln(6f)
+    val px = IntArray(w * h) { i ->
+        val v = ((hi - kotlin.math.ln(d[i].coerceIn(0.3f, 6f))) / (hi - lo) * 255f).toInt().coerceIn(0, 255)
+        lut[v]
+    }
+    return android.graphics.Bitmap.createBitmap(px, w, h, android.graphics.Bitmap.Config.ARGB_8888)
+}
 
 // Distance slider: log scale 0.2 m … 10 m, last 5% = infinity
 private fun sliderToDist(s: Float): Float = if (s >= 0.97f) Float.POSITIVE_INFINITY else exp(ln(0.2f) + s / 0.97f * (ln(10f) - ln(0.2f)))
@@ -152,6 +165,9 @@ fun ThermalScreen(thermal: ThermalController) {
     val depthStatus by depthEst.status.collectAsState()
     val depthProgress by depthEst.progress.collectAsState()
     val depthMap = remember { java.util.concurrent.atomic.AtomicReference<FloatArray?>(null) }
+    val depthVersion = remember { kotlinx.coroutines.flow.MutableStateFlow(0) }
+    val depthVer by depthVersion.collectAsState()
+    var depthBmp by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     val warp = remember { DepthWarp() }
     var warped by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(depthOn) { if (depthOn) depthEst.prepare() }
@@ -198,7 +214,7 @@ fun ThermalScreen(thermal: ThermalController) {
             analysis.setAnalyzer(exec) { img ->
                 val up = uprightBitmap(img); img.close()
                 luma.set(lumaOf(up))
-                if (depthActive.get()) depthEst.estimate(up)?.let { depthMap.set(it) }
+                if (depthActive.get()) depthEst.estimate(up)?.let { depthMap.set(it); depthVersion.value++ }
             }
             provider.unbindAll()
             runCatching { provider.bindToLifecycle(lifecycle, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture, analysis, videoCapture) }
@@ -252,6 +268,18 @@ fun ThermalScreen(thermal: ThermalController) {
         warped = if (depthOn && c != null && st != null && align.stereo == null)
             withContext(Dispatchers.Default) { warp.render(c, tv.tw, tv.th, st.lo, st.hi, palette, depthMap.get(), align, dist, showHidden).copy(android.graphics.Bitmap.Config.ARGB_8888, false) }
         else null
+    }
+
+    LaunchedEffect(depthVer, mode) {
+        depthBmp = if (mode == ViewMode.DEPTH || mode == ViewMode.CAM_DEPTH) depthMap.get()?.let { withContext(Dispatchers.Default) { depthBitmap(it) } } else null
+    }
+
+    fun depthAt(p: Offset): Float? {
+        val d = depthMap.get() ?: return null
+        if (box.width == 0) return null
+        val x = (p.x / box.width * DepthEstimator.W).toInt().coerceIn(0, DepthEstimator.W - 1)
+        val y = (p.y / box.height * DepthEstimator.H).toInt().coerceIn(0, DepthEstimator.H - 1)
+        return d[y * DepthEstimator.W + x]
     }
 
     fun thermalMatrix(): Matrix? {
@@ -385,16 +413,24 @@ fun ThermalScreen(thermal: ThermalController) {
                 }
                 .pointerInput(calibrating) { if (!calibrating) detectTapGestures { spot = if (spot == null) it else null } },
         ) {
-            if (mode != ViewMode.THERMAL) AndroidView({ previewView }, Modifier.fillMaxSize())
+            if (mode != ViewMode.THERMAL && mode != ViewMode.DEPTH) AndroidView({ previewView }, Modifier.fillMaxSize())
             Canvas(Modifier.fillMaxSize()) {
                 val m = thermalMatrix()
                 val b = tv.bitmap
+                val db = depthBmp
+                val depthMode = mode == ViewMode.DEPTH || mode == ViewMode.CAM_DEPTH
+                if (depthMode && db != null) drawIntoCanvas { c ->
+                    val p = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+                    p.alpha = if (mode == ViewMode.DEPTH) 255 else (opacity * 255).toInt()
+                    c.nativeCanvas.drawBitmap(db, null, android.graphics.RectF(0f, 0f, size.width, size.height), p)
+                }
                 val wb = warped
-                if (mode != ViewMode.CAMERA && wb != null) drawIntoCanvas { c ->
+                if (depthMode) { /* depth views: no thermal layer */ }
+                else if (mode != ViewMode.CAMERA && wb != null) drawIntoCanvas { c ->
                     val p = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
                     p.alpha = if (mode == ViewMode.THERMAL) 255 else (opacity * 255).toInt()
                     c.nativeCanvas.drawBitmap(wb, null, android.graphics.RectF(0f, 0f, size.width, size.height), p)
-                } else if (mode != ViewMode.CAMERA && m != null && b != null) drawIntoCanvas { c ->
+                } else if (mode != ViewMode.CAMERA && !depthMode && m != null && b != null) drawIntoCanvas { c ->
                     val p = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
                     p.alpha = if (mode == ViewMode.THERMAL) 255 else (opacity * 255).toInt()
                     c.nativeCanvas.drawBitmap(b, m, p)
@@ -413,9 +449,19 @@ fun ThermalScreen(thermal: ThermalController) {
                 }
                 spot?.let { s ->
                     drawCircle(Color.Green, 14f, s, style = androidx.compose.ui.graphics.drawscope.Stroke(4f))
-                    spotTemp(s)?.let { t -> drawIntoCanvas { it.nativeCanvas.drawText("%.1f°".format(t), s.x + 18, s.y - 14, android.graphics.Paint().apply { color = android.graphics.Color.GREEN; textSize = 40f; setShadowLayer(4f, 0f, 0f, android.graphics.Color.BLACK) }) } }
+                    val dm = mode == ViewMode.DEPTH || mode == ViewMode.CAM_DEPTH
+                    if (dm) depthAt(s)?.let { z -> drawIntoCanvas { it.nativeCanvas.drawText("%.2f m".format(z), s.x + 18, s.y - 14, android.graphics.Paint().apply { color = android.graphics.Color.WHITE; textSize = 40f; setShadowLayer(4f, 0f, 0f, android.graphics.Color.BLACK) }) } }
+                    else spotTemp(s)?.let { t -> drawIntoCanvas { it.nativeCanvas.drawText("%.1f°".format(t), s.x + 18, s.y - 14, android.graphics.Paint().apply { color = android.graphics.Color.GREEN; textSize = 40f; setShadowLayer(4f, 0f, 0f, android.graphics.Color.BLACK) }) } }
                 }
             }
+            if ((mode == ViewMode.DEPTH || mode == ViewMode.CAM_DEPTH) && depthBmp == null) Text(
+                if (!depthOn) "Turn on the Depth chip to see the depth map" else "Depth model: $depthStatus",
+                color = Color.White, fontSize = 13.sp, modifier = Modifier.align(UiAlign.Center).background(Color(0x99000000)).padding(8.dp),
+            )
+            if (mode == ViewMode.DEPTH || mode == ViewMode.CAM_DEPTH) Text(
+                "near 0.3 m ◀ red · yellow · green · blue ▶ far 6 m   (tap = distance)",
+                color = Color.White, fontSize = 11.sp, modifier = Modifier.align(UiAlign.BottomCenter).background(Color(0x99000000)).padding(4.dp),
+            )
             if (calibrating) Text(
                 if (align.stereo != null) "Stereo calibration active — only distance changes the overlay. Remove it in Settings to align by hand."
                 else "ALIGN: point at a warm object ${fmtDist(dist)} away. Drag / pinch / twist the thermal layer until edges match.",
@@ -425,7 +471,7 @@ fun ThermalScreen(thermal: ThermalController) {
 
         // ---- controls ----
         Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ViewMode.entries.forEach { m -> FilterChip(mode == m, { mode = m }, { Text(m.label) }) }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -437,7 +483,7 @@ fun ThermalScreen(thermal: ThermalController) {
                     thermal.renderer.scale = if (thermal.renderer.scale >= 4) 2 else 4
                 }, { Text("HD upscale", fontSize = 12.sp) })
             }
-            if (mode == ViewMode.FUSION) {
+            if (mode == ViewMode.FUSION || mode == ViewMode.CAM_DEPTH) {
                 Text("Thermal opacity ${(opacity * 100).roundToInt()}%", color = Color.White, fontSize = 13.sp)
                 Slider(opacity, { opacity = it })
             }
