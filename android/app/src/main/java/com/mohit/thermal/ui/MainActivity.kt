@@ -91,6 +91,8 @@ import com.mohit.thermal.align.Alignment
 import com.mohit.thermal.align.AlignmentStore
 import com.mohit.thermal.align.AutoAlign
 import com.mohit.thermal.capture.MediaSaver
+import com.mohit.thermal.depth.DepthEstimator
+import com.mohit.thermal.depth.DepthWarp
 import com.mohit.thermal.capture.ThermalStreamWriter
 import com.mohit.thermal.render.Palette
 import com.mohit.thermal.update.UpdateCard
@@ -143,6 +145,18 @@ fun ThermalScreen(thermal: ThermalController) {
     var calibrating by remember { mutableStateOf(false) }
     var autoTrack by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    val prefs = remember { ctx.getSharedPreferences("ui", android.content.Context.MODE_PRIVATE) }
+    var depthOn by remember { mutableStateOf(prefs.getBoolean("depth", true)) }
+    var showHidden by remember { mutableStateOf(prefs.getBoolean("showHidden", false)) }
+    val depthEst = remember { DepthEstimator(ctx.applicationContext) }
+    val depthStatus by depthEst.status.collectAsState()
+    val depthProgress by depthEst.progress.collectAsState()
+    val depthMap = remember { java.util.concurrent.atomic.AtomicReference<FloatArray?>(null) }
+    val warp = remember { DepthWarp() }
+    var warped by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(depthOn) { if (depthOn) depthEst.prepare() }
+    val depthActive = remember { java.util.concurrent.atomic.AtomicBoolean(false) }   // read by the camera thread
+    LaunchedEffect(depthOn, depthStatus) { depthActive.set(depthOn && depthStatus == "ready"); if (!depthOn) depthMap.set(null) }
     var box by remember { mutableStateOf(IntSize.Zero) }
     var spot by remember { mutableStateOf<Offset?>(null) }
     var recording by remember { mutableStateOf<Recording?>(null) }
@@ -169,7 +183,8 @@ fun ThermalScreen(thermal: ThermalController) {
     val ratio43 = remember { ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY).build() }
     val previewView = remember { PreviewView(ctx).apply { scaleType = PreviewView.ScaleType.FIT_CENTER; implementationMode = PreviewView.ImplementationMode.COMPATIBLE } }
     val imageCapture = remember { ImageCapture.Builder().setResolutionSelector(ratio43).setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build() }
-    val analysis = remember { ImageAnalysis.Builder().setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY).build()).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build() }
+    val analysis = remember { ImageAnalysis.Builder().setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY).build()).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+        .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888).build() }
     val videoCapture = remember { VideoCapture.withOutput(Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).setAspectRatio(androidx.camera.core.AspectRatio.RATIO_4_3).build()) }
     val luma = remember { java.util.concurrent.atomic.AtomicReference<Triple<ByteArray, Int, Int>?>(null) }
     val exec = remember { Executors.newSingleThreadExecutor() }
@@ -180,7 +195,11 @@ fun ThermalScreen(thermal: ThermalController) {
         fut.addListener({
             val provider = fut.get()
             val preview = Preview.Builder().setResolutionSelector(ratio43).build().also { it.surfaceProvider = previewView.surfaceProvider }
-            analysis.setAnalyzer(exec) { img -> luma.set(portraitLuma(img)); img.close() }
+            analysis.setAnalyzer(exec) { img ->
+                val up = uprightBitmap(img); img.close()
+                luma.set(lumaOf(up))
+                if (depthActive.get()) depthEst.estimate(up)?.let { depthMap.set(it) }
+            }
             provider.unbindAll()
             runCatching { provider.bindToLifecycle(lifecycle, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture, analysis, videoCapture) }
                 .onFailure { provider.bindToLifecycle(lifecycle, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture, analysis) }
@@ -226,6 +245,13 @@ fun ThermalScreen(thermal: ThermalController) {
             delay(33)
         }
         store.distanceM = if (dist.isInfinite()) 1000f else dist
+    }
+
+    LaunchedEffect(tv.frameNs, depthOn, showHidden, align, dist, palette) {
+        val c = tv.celsius; val st = tv.stats
+        warped = if (depthOn && c != null && st != null && align.stereo == null)
+            withContext(Dispatchers.Default) { warp.render(c, tv.tw, tv.th, st.lo, st.hi, palette, depthMap.get(), align, dist, showHidden).copy(android.graphics.Bitmap.Config.ARGB_8888, false) }
+        else null
     }
 
     fun thermalMatrix(): Matrix? {
@@ -363,7 +389,12 @@ fun ThermalScreen(thermal: ThermalController) {
             Canvas(Modifier.fillMaxSize()) {
                 val m = thermalMatrix()
                 val b = tv.bitmap
-                if (mode != ViewMode.CAMERA && m != null && b != null) drawIntoCanvas { c ->
+                val wb = warped
+                if (mode != ViewMode.CAMERA && wb != null) drawIntoCanvas { c ->
+                    val p = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+                    p.alpha = if (mode == ViewMode.THERMAL) 255 else (opacity * 255).toInt()
+                    c.nativeCanvas.drawBitmap(wb, null, android.graphics.RectF(0f, 0f, size.width, size.height), p)
+                } else if (mode != ViewMode.CAMERA && m != null && b != null) drawIntoCanvas { c ->
                     val p = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
                     p.alpha = if (mode == ViewMode.THERMAL) 255 else (opacity * 255).toInt()
                     c.nativeCanvas.drawBitmap(b, m, p)
@@ -414,6 +445,16 @@ fun ThermalScreen(thermal: ThermalController) {
                 Text("Distance ${fmtDist(dist)}", color = Color.White, fontSize = 13.sp, modifier = Modifier.width(120.dp))
                 FilterChip(autoTrack, { autoTrack = !autoTrack }, { Text("Auto") })
                 Spacer(Modifier.width(6.dp))
+                FilterChip(depthOn, { depthOn = !depthOn; prefs.edit().putBoolean("depth", depthOn).apply() }, {
+                    Text(when {
+                        !depthOn -> "Depth"
+                        depthStatus == "downloading" -> "Depth ${(depthProgress * 100).roundToInt()}%"
+                        depthStatus == "ready" -> "Depth ✓"
+                        depthStatus.startsWith("error") -> "Depth ✗"
+                        else -> "Depth…"
+                    })
+                })
+                Spacer(Modifier.width(6.dp))
                 OutlinedButton(onClick = {
                     val l = luma.get(); val v = thermal.view.value
                     if (l != null && v.celsius != null) {
@@ -463,6 +504,13 @@ fun ThermalScreen(thermal: ThermalController) {
                     OutlinedButton({ importCal.launch(arrayOf("application/json", "text/plain", "*/*")) }) { Text("Import calibration.json") }
                     if (sc != null) TextButton({ align = store.clearStereo() }) { Text("Remove") }
                 }
+                Row(verticalAlignment = UiAlign.CenterVertically) {
+                    androidx.compose.material3.Switch(showHidden, { showHidden = it; prefs.edit().putBoolean("showHidden", it).apply() })
+                    Spacer(Modifier.width(8.dp))
+                    Text("Show areas hidden from the thermal camera (hatched)")
+                }
+                Text("Depth model: $depthStatus" + (if (depthStatus == "ready") " · ${depthEst.lastMs} ms/frame" else "") +
+                     (if (depthStatus == "ready") " · hidden ${(warp.hiddenFraction * 100).roundToInt()}%" else ""))
                 UpdateCard(always = true)
             }
         },
@@ -471,6 +519,28 @@ fun ThermalScreen(thermal: ThermalController) {
 
 private fun toast(ctx: android.content.Context, msg: String) =
     ContextCompat.getMainExecutor(ctx).execute { Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show() }
+
+/** Analysis frame (RGBA) as an upright portrait bitmap, ≤ 640 px on the long side. */
+private fun uprightBitmap(img: ImageProxy): android.graphics.Bitmap {
+    val src = img.toBitmap()
+    val rot = img.imageInfo.rotationDegrees.toFloat()
+    val s = 640f / maxOf(src.width, src.height)
+    val m = Matrix().apply { postScale(s, s); postRotate(rot) }
+    return android.graphics.Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+}
+
+/** Downsampled luminance (≤ 240 px on the short side) for edge matching. */
+private fun lumaOf(b: android.graphics.Bitmap): Triple<ByteArray, Int, Int> {
+    val step = maxOf(1, minOf(b.width, b.height) / 240)
+    val w = b.width / step; val h = b.height / step
+    val px = IntArray(b.width * b.height); b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+    val out = ByteArray(w * h)
+    for (y in 0 until h) for (x in 0 until w) {
+        val p = px[y * step * b.width + x * step]
+        out[y * w + x] = ((((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 + (p and 0xFF) * 29) shr 8).toByte()
+    }
+    return Triple(out, w, h)
+}
 
 /** Y plane of an analysis frame, rotated upright (portrait) and downsampled to ≤ 320 px wide. */
 private fun portraitLuma(img: ImageProxy): Triple<ByteArray, Int, Int> {
