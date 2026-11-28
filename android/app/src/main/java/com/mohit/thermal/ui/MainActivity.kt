@@ -177,8 +177,9 @@ fun ThermalScreen(thermal: ThermalController) {
     var warped by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     LaunchedEffect(depthOn, depthRes) { if (depthOn) depthEst.prepare(depthRes) }
     LaunchedEffect(depthFps) { depthEst.maxFps = depthFps }
+    LaunchedEffect(Unit) { depthEst.onDepth = { m -> depthMap.set(m); depthVersion.value++ } }
     val depthActive = remember { java.util.concurrent.atomic.AtomicBoolean(false) }   // read by the camera thread
-    LaunchedEffect(depthOn, depthStatus) { depthActive.set(depthOn && depthStatus == "ready"); if (!depthOn) depthMap.set(null) }
+    LaunchedEffect(depthOn, depthStatus) { depthActive.set(depthOn && (depthStatus == "ready" || depthStatus.startsWith("loading (GPU"))); if (!depthOn) depthMap.set(null) }
     var box by remember { mutableStateOf(IntSize.Zero) }
     var spot by remember { mutableStateOf<Offset?>(null) }
     var recording by remember { mutableStateOf<Recording?>(null) }
@@ -220,7 +221,7 @@ fun ThermalScreen(thermal: ThermalController) {
             analysis.setAnalyzer(exec) { img ->
                 val up = uprightBitmap(img); img.close()
                 luma.set(lumaOf(up))
-                if (depthActive.get()) depthEst.estimate(up)?.let { depthMap.set(it); depthVersion.value++ }
+                if (depthActive.get()) depthEst.submit(up)
             }
             provider.unbindAll()
             runCatching { provider.bindToLifecycle(lifecycle, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture, analysis, videoCapture) }
@@ -577,6 +578,8 @@ fun ThermalScreen(thermal: ThermalController) {
         }
     }
 
+    var tick by remember { mutableStateOf(0) }
+    LaunchedEffect(showSettings) { while (showSettings) { delay(500); tick++ } }
     if (showSettings) AlertDialog(
         onDismissRequest = { showSettings = false },
         confirmButton = { TextButton({ showSettings = false }) { Text("Close") } },
@@ -597,6 +600,7 @@ fun ThermalScreen(thermal: ThermalController) {
                     Spacer(Modifier.width(8.dp))
                     Text("Show areas hidden from the thermal camera (hatched)")
                 }
+                @Suppress("UNUSED_EXPRESSION") tick
                 Text("Depth model: $depthStatus" + (if (depthStatus == "ready") " · ${depthEst.backend} · ${depthEst.lastMs} ms/frame (metre-scale refresh ${depthEst.anchorMs} ms every 6 s)" else "") +
                      (if (depthStatus == "ready") " · hidden ${(warp.hiddenFraction * 100).roundToInt()}%" else ""))
                 if (depthEst.startMs > 0) Text("Depth now ${depthEst.lastMs} ms vs ${depthEst.startMs} ms at start" +

@@ -123,7 +123,7 @@ class DepthEstimator(private val ctx: Context) {
     private fun tryGpu(r: Res): org.tensorflow.lite.Interpreter? {
         gpu?.close(); gpu = null
         val errs = mutableListOf<String>()
-        try {
+        if (!gpuDisabled) try {
             val o = org.tensorflow.lite.gpu.GpuDelegate.Options().apply {
                 setPrecisionLossAllowed(true)
                 setInferencePreference(org.tensorflow.lite.gpu.GpuDelegate.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
@@ -140,6 +140,49 @@ class DepthEstimator(private val ctx: Context) {
         backendErrors = errs.joinToString("; "); return null
     }
     @Volatile private var usedGpu = false
+
+    // ---- dedicated worker: the camera thread never waits on depth; a watchdog rescues a hung GPU setup ----
+    /** Called on the worker thread with each new depth map. */
+    @Volatile var onDepth: ((DepthMap) -> Unit)? = null
+    private val latest = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
+    private val signal = Object()
+    @Volatile private var generation = 0
+    @Volatile private var gpuInitStart = 0L
+    @Volatile private var gpuDisabled = false
+    private var workerStarted = false
+
+    /** Non-blocking: hand the newest camera frame to the depth worker (older pending frames are dropped). */
+    fun submit(frame: Bitmap) {
+        if (status.value != "ready" && !status.value.startsWith("loading (GPU")) return
+        latest.set(frame); synchronized(signal) { signal.notifyAll() }
+        if (!workerStarted) { workerStarted = true; startWorker(); startWatchdog() }
+    }
+
+    private fun startWorker() {
+        val gen = ++generation
+        thread(name = "depth-worker-$gen") {
+            while (gen == generation) {
+                val f = latest.getAndSet(null)
+                if (f == null) { synchronized(signal) { signal.wait(200) }; continue }
+                try { estimate(f)?.let { m -> if (gen == generation) onDepth?.invoke(m) } }
+                catch (t: Throwable) { Log.w(TAG, "depth frame failed", t); backendErrors = "depth: ${t.message?.take(80)}" }
+            }
+        }
+    }
+
+    private fun startWatchdog() = thread(name = "depth-watchdog", isDaemon = true) {
+        while (true) {
+            Thread.sleep(1000)
+            val st = gpuInitStart
+            if (st > 0 && System.currentTimeMillis() - st > 15_000) {
+                Log.w(TAG, "GPU setup hung >15 s — abandoning it, restarting worker on CPU")
+                gpuDisabled = true; gpuInitStart = 0L; gpu = null; gpuTried = false
+                backendErrors = "GPU: setup took >15 s on this device, using CPU"
+                status.value = "ready"
+                startWorker()                                       // old worker is stuck in native code; ignore it
+            }
+        }
+    }
 
     private fun download(url: String, dst: File, i: Int, n: Int) {
         status.value = "downloading"
@@ -161,14 +204,18 @@ class DepthEstimator(private val ctx: Context) {
     }
 
     /** Metric depth for an upright portrait frame, or null if not ready / rate-limited (caller keeps the last map). */
-    fun estimate(frame: Bitmap): DepthMap? = synchronized(this) {
+    private fun estimate(frame: Bitmap): DepthMap? {
         val r = loaded ?: return null; val s = cpu ?: return null; val e = env ?: return null
         val now = System.currentTimeMillis()
         if (now - lastRun < 1000L / maxFps.coerceAtLeast(1)) return null
         lastRun = now
         val t0 = System.nanoTime()
         if (!gpuTried) {
-            gpuTried = true; gpu = tryGpu(r)
+            gpuTried = true
+            if (!gpuDisabled) { gpuInitStart = System.currentTimeMillis(); status.value = "loading (GPU ${r.label})" }
+            gpu = tryGpu(r)
+            gpuInitStart = 0L
+            if (status.value.startsWith("loading (GPU")) status.value = "ready"
             backend = when { gpu == null -> "ZipDepth ONNX CPU×$cpuThreads"; usedGpu -> "ZipDepth GPU"; else -> "ZipDepth LiteRT CPU×$cpuThreads (XNNPACK)" } + " ${r.label} + DA2 anchor"
         }
         val sb = scaled!!
