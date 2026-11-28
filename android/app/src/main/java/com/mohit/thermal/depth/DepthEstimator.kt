@@ -14,117 +14,152 @@ import java.nio.FloatBuffer
 import kotlin.concurrent.thread
 
 /**
- * Monocular METRIC depth on the phone: Depth-Anything-V2 Metric-Indoor-Small (Apache-2.0), exported to ONNX at
- * 210x280 (portrait 3:4; ~1.8x faster than 280x378 with 0.98 structural agreement — lower breaks the ViT).
- * Output is depth in metres (280 rows x 210 cols). This export reads ~1.48x farther than the full-res model the
- * calibration was built with → [SCALE] (0.676, measured over 23 images).
- * The model (~99 MB) is downloaded once from the repo's `models-1` release, not shipped in the APK.
+ * Hybrid on-device depth:
+ *  • ZipDepth (6.1M-param CNN, MIT, github.com/fabiotosi92/ZipDepth) runs on EVERY frame at 288x384 → relative
+ *    inverse depth d (~3.5x cheaper than Depth-Anything at 210x280, 0.92 agreement on our pairs).
+ *  • Depth-Anything-V2 Metric-Indoor-Small runs every [ANCHOR_MS] in the background at 210x280 → metres; each run
+ *    refits the per-scene conversion 1/Z = a·d + b (the scale varies ~2.5x between scenes, so it must be live).
+ * Output of [estimate]: metric depth in metres, H rows x W cols (288x384 grid).
+ * Models are downloaded once from the repo's models-1 release.
  */
 class DepthEstimator(private val ctx: Context) {
     companion object {
-        const val W = 210
-        const val H = 280
-        const val SCALE = 0.676f
+        const val W = 288
+        const val H = 384
+        private const val DA_W = 210
+        private const val DA_H = 280
+        private const val DA_SCALE = 0.676f          // 210x280 DA2 vs full-res reference (calibration was built on that)
+        private const val ANCHOR_MS = 2000L
         private const val TAG = "Depth"
-        private const val URL_MODEL =
-            "https://github.com/MohitBurkule/thermal-fusion/releases/download/models-1/da2_metric_210x280.onnx"
+        private const val BASE = "https://github.com/MohitBurkule/thermal-fusion/releases/download/models-1/"
         private val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
         private val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
     }
 
-    /** "missing" | "downloading" | "ready" | "error: …" ; progress 0..1 while downloading. */
     val status = MutableStateFlow("missing")
     val progress = MutableStateFlow(0f)
     @Volatile var lastMs = 0L; private set
     @Volatile var backend = ""; private set
     @Volatile var backendErrors = ""; private set
+    @Volatile var anchorMs = 0L; private set
 
-    private val modelFile = File(ctx.filesDir, "da2_metric_210x280.onnx")
+    private val zipFile = File(ctx.filesDir, "zipdepth_288x384.onnx")
+    private val daFile = File(ctx.filesDir, "da2_metric_210x280.onnx")
     private var env: OrtEnvironment? = null
-    private var session: OrtSession? = null
-    private val chw = FloatArray(3 * W * H)
+    private var zip: OrtSession? = null
+    private var da: OrtSession? = null
+    private val zipIn = FloatArray(3 * W * H)
     private val px = IntArray(W * H)
 
-    fun isDownloaded() = modelFile.exists() && modelFile.length() > 50_000_000
+    // live conversion 1/Z = a·d + b  (initial values: global fit over 77 indoor scenes)
+    @Volatile private var a = 7.81f
+    @Volatile private var b = 0.215f
+    @Volatile private var lastAnchor = 0L
+    @Volatile private var anchorBusy = false
 
     fun prepare() {
-        if (status.value == "downloading" || session != null) return
+        if (status.value == "downloading" || zip != null) return
         thread(name = "depth-prepare") {
             try {
-                if (!isDownloaded()) download()
-                val e = OrtEnvironment.getEnvironment()
-                val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-                // Try accelerators in order; record why each one failed so Settings can show it.
-                val errs = mutableListOf<String>()
-                fun opts(f: OrtSession.SessionOptions.() -> Unit) = OrtSession.SessionOptions().apply {
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT); f()
+                listOf(zipFile to "zipdepth_288x384.onnx", daFile to "da2_metric_210x280.onnx").forEachIndexed { i, (f, name) ->
+                    if (!(f.exists() && f.length() > 5_000_000)) download(BASE + name, f, i, 2)
                 }
-                // NNAPI was tried in build 12/13: >20 s compile on Pixel 10 and it kept the CPU busy afterwards → not used.
-                session = null
-                    ?: runCatching {
-                        status.value = "loading (XNNPACK)"
-                        // ALL_OPT fuses nodes into forms XNNPACK rejects ("Invalid model. Node input …") → BASIC_OPT
-                        e.createSession(modelFile.absolutePath, OrtSession.SessionOptions().apply {
-                            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
-                            setIntraOpNumThreads(1); addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
-                        }).also { backend = "XNNPACK×$threads" }
-                    }.onFailure { errs += "XNNPACK: ${it.message?.take(80)}" }.getOrNull()
-                    ?: run { status.value = "loading (CPU)"; e.createSession(modelFile.absolutePath, opts { setIntraOpNumThreads(threads) }).also { backend = "CPU×$threads" } }
-                backendErrors = errs.joinToString("; ")
+                listOf("depth_anything_v2.tflite", "da2_metric_280x378.onnx").forEach { File(ctx.filesDir, it).delete() }
+                status.value = "loading"
+                val e = OrtEnvironment.getEnvironment()
+                val n = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+                fun opts(t: Int) = OrtSession.SessionOptions().apply {
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT); setIntraOpNumThreads(t)
+                }
                 env = e
+                zip = e.createSession(zipFile.absolutePath, opts(n))
+                da = e.createSession(daFile.absolutePath, opts(2))      // background anchor: leave cores for ZipDepth
+                backend = "ZipDepth CPU×$n + DA2 anchor"
                 status.value = "ready"
             } catch (t: Throwable) {
-                Log.e(TAG, "prepare failed", t)
-                status.value = "error: ${t.message}"
+                Log.e(TAG, "prepare failed", t); status.value = "error: ${t.message}"
             }
         }
     }
 
-    private fun download() {
-        status.value = "downloading"; progress.value = 0f
-        val tmp = File(ctx.filesDir, "depth.tmp")
-        var c = URL(URL_MODEL).openConnection() as HttpURLConnection
+    private fun download(url: String, dst: File, i: Int, n: Int) {
+        status.value = "downloading"
+        val tmp = File(ctx.filesDir, dst.name + ".tmp")
+        val c = URL(url).openConnection() as HttpURLConnection
         c.instanceFollowRedirects = true; c.connectTimeout = 20000; c.readTimeout = 60000
-        if (c.responseCode !in 200..299) throw IllegalStateException("HTTP ${c.responseCode}")
+        if (c.responseCode !in 200..299) throw IllegalStateException("HTTP ${c.responseCode} for ${dst.name}")
         val total = c.contentLengthLong
-        c.inputStream.use { inp ->
-            tmp.outputStream().use { out ->
-                val buf = ByteArray(1 shl 16); var read = 0L
-                while (true) {
-                    val n = inp.read(buf); if (n < 0) break
-                    out.write(buf, 0, n); read += n
-                    if (total > 0) progress.value = (read.toFloat() / total).coerceAtMost(0.99f)
-                }
+        c.inputStream.use { inp -> tmp.outputStream().use { out ->
+            val buf = ByteArray(1 shl 16); var read = 0L
+            while (true) {
+                val k = inp.read(buf); if (k < 0) break
+                out.write(buf, 0, k); read += k
+                if (total > 0) progress.value = ((i + read.toFloat() / total) / n).coerceAtMost(0.99f)
             }
-        }
-        if (tmp.length() < 50_000_000) { tmp.delete(); throw IllegalStateException("model download incomplete") }
-        File(ctx.filesDir, "depth_anything_v2.tflite").delete()     // older models, no longer used
-        File(ctx.filesDir, "da2_metric_280x378.onnx").delete()
-        tmp.renameTo(modelFile); progress.value = 1f
+        } }
+        if (tmp.length() < 5_000_000) { tmp.delete(); throw IllegalStateException("${dst.name} download incomplete") }
+        tmp.renameTo(dst)
     }
 
-    /** Metric depth (metres, already scaled by [SCALE]) for an upright portrait frame: H rows x W cols, or null. */
-    @Synchronized fun estimate(frame: Bitmap): FloatArray? {
-        val s = session ?: return null; val e = env ?: return null
+    /** Metric depth (m) for an upright portrait frame on the W x H grid, or null if not ready. */
+    fun estimate(frame: Bitmap): FloatArray? {
+        val s = zip ?: return null; val e = env ?: return null
         val t0 = System.nanoTime()
-        val b = if (frame.width == W && frame.height == H) frame else Bitmap.createScaledBitmap(frame, W, H, true)
-        b.getPixels(px, 0, W, 0, 0, W, H)
+        val bmp = Bitmap.createScaledBitmap(frame, W, H, true)
+        bmp.getPixels(px, 0, W, 0, 0, W, H)
         val plane = W * H
-        for (i in 0 until plane) {
+        for (i in 0 until plane) {                                  // ZipDepth normalises internally: plain 0..1 RGB
             val p = px[i]
-            chw[i] = (((p shr 16) and 0xFF) / 255f - MEAN[0]) / STD[0]
-            chw[plane + i] = (((p shr 8) and 0xFF) / 255f - MEAN[1]) / STD[1]
-            chw[2 * plane + i] = ((p and 0xFF) / 255f - MEAN[2]) / STD[2]
+            zipIn[i] = ((p shr 16) and 0xFF) / 255f
+            zipIn[plane + i] = ((p shr 8) and 0xFF) / 255f
+            zipIn[2 * plane + i] = (p and 0xFF) / 255f
         }
-        OnnxTensor.createTensor(e, FloatBuffer.wrap(chw), longArrayOf(1, 3, H.toLong(), W.toLong())).use { input ->
-            s.run(mapOf("image" to input)).use { out ->
-                @Suppress("UNCHECKED_CAST")
-                val arr = (out[0].value as Array<Array<FloatArray>>)[0]
-                val d = FloatArray(plane)
-                for (y in 0 until H) for (x in 0 until W) d[y * W + x] = arr[y][x] * SCALE
-                lastMs = (System.nanoTime() - t0) / 1_000_000
-                return d
+        val d = OnnxTensor.createTensor(e, FloatBuffer.wrap(zipIn), longArrayOf(1, 3, H.toLong(), W.toLong())).use { inp ->
+            s.run(mapOf("image" to inp)).use { out -> (out[0] as OnnxTensor).floatBuffer.let { fb -> FloatArray(plane).also { fb.get(it) } } }
+        }
+        val now = System.currentTimeMillis()
+        if (!anchorBusy && now - lastAnchor > ANCHOR_MS) {
+            anchorBusy = true; lastAnchor = now
+            anchor(frame.copy(Bitmap.Config.ARGB_8888, false), d.copyOf())
+        }
+        val aa = a; val bb = b
+        val z = FloatArray(plane) { 1f / (aa * d[it] + bb).coerceAtLeast(1f / 30f) }
+        lastMs = (System.nanoTime() - t0) / 1_000_000
+        return z
+    }
+
+    /** Background: metric DA2 on this frame → least-squares fit of 1/Z against ZipDepth's d on a sparse grid. */
+    private fun anchor(frame: Bitmap, d: FloatArray) = thread(name = "depth-anchor") {
+        try {
+            val s = da ?: return@thread; val e = env ?: return@thread
+            val t0 = System.nanoTime()
+            val bmp = Bitmap.createScaledBitmap(frame, DA_W, DA_H, true)
+            val p = IntArray(DA_W * DA_H); bmp.getPixels(p, 0, DA_W, 0, 0, DA_W, DA_H)
+            val pl = DA_W * DA_H; val x = FloatArray(3 * pl)
+            for (i in 0 until pl) {
+                val c = p[i]
+                x[i] = (((c shr 16) and 0xFF) / 255f - MEAN[0]) / STD[0]
+                x[pl + i] = (((c shr 8) and 0xFF) / 255f - MEAN[1]) / STD[1]
+                x[2 * pl + i] = ((c and 0xFF) / 255f - MEAN[2]) / STD[2]
             }
-        }
+            val z = OnnxTensor.createTensor(e, FloatBuffer.wrap(x), longArrayOf(1, 3, DA_H.toLong(), DA_W.toLong())).use { inp ->
+                s.run(mapOf("image" to inp)).use { out -> (out[0] as OnnxTensor).floatBuffer.let { fb -> FloatArray(pl).also { fb.get(it) } } }
+            }
+            var n = 0; var sx = 0.0; var sy = 0.0; var sxx = 0.0; var sxy = 0.0
+            for (yy in 4 until DA_H - 4 step 4) for (xx in 4 until DA_W - 4 step 4) {
+                val zm = z[yy * DA_W + xx] * DA_SCALE; if (zm < 0.15f || zm > 30f) continue
+                val dz = d[(yy * H / DA_H) * W + (xx * W / DA_W)].toDouble()
+                val iy = 1.0 / zm
+                n++; sx += dz; sy += iy; sxx += dz * dz; sxy += dz * iy
+            }
+            val den = n * sxx - sx * sx
+            if (n > 100 && den > 1e-12) {
+                val na = ((n * sxy - sx * sy) / den).toFloat(); val nb = ((sy - na * sx) / n).toFloat()
+                if (na > 0f) { a = 0.5f * a + 0.5f * na; b = 0.5f * b + 0.5f * nb }
+            }
+            anchorMs = (System.nanoTime() - t0) / 1_000_000
+        } catch (t: Throwable) {
+            Log.w(TAG, "anchor failed", t); backendErrors = "anchor: ${t.message?.take(80)}"
+        } finally { anchorBusy = false }
     }
 }

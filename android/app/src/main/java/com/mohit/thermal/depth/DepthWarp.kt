@@ -20,6 +20,8 @@ class DepthWarp(val outW: Int = 270, val outH: Int = 360) {
     private val ws = FloatArray(outW * outH)
     private var bmp: Bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
     var hiddenFraction = 0f; private set
+    /** 1 where the last render found the surface hidden from the thermal camera (outW x outH). */
+    val hiddenMask = ByteArray(outW * outH)
 
     /**
      * @param celsius oriented thermal frame tw x th
@@ -50,6 +52,7 @@ class DepthWarp(val outW: Int = 270, val outH: Int = 360) {
         }
         val lut = palette.lut; val k = 255f / (hi - lo)
         var hidden = 0; var inside = 0
+        java.util.Arrays.fill(hiddenMask, 0)
         for (i in 0 until outW * outH) {
             val qx = qxs[i]; val qy = qys[i]
             if (qx < 0f || qy < 0f || qx >= tw - 1 || qy >= th - 1) { pixels[i] = 0; continue }
@@ -57,7 +60,7 @@ class DepthWarp(val outW: Int = 270, val outH: Int = 360) {
             val x0 = qx.toInt(); val y0 = qy.toInt()
             val near = maxOf(zbuf[y0 * tw + x0], zbuf[y0 * tw + x0 + 1], zbuf[(y0 + 1) * tw + x0], zbuf[(y0 + 1) * tw + x0 + 1])
             if (depth != null && ws[i] < near * 0.94f) {        // farther than what the thermal camera sees here
-                hidden++
+                hidden++; hiddenMask[i] = 1
                 val xx = i % outW; val yy = i / outW
                 pixels[i] = if (showHidden && ((xx + yy) / 3) % 2 == 0) 0x99404040.toInt() else 0
                 continue

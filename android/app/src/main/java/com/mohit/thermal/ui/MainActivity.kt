@@ -284,6 +284,18 @@ fun ThermalScreen(thermal: ThermalController) {
         return d[y * DepthEstimator.W + x]
     }
 
+    /** Thermal-only view: the raw thermal image fitted to the viewport (no alignment, warp, gaps or hatching). */
+    fun rawFitMatrix(): Matrix? {
+        val b = tv.bitmap ?: return null
+        if (box.width == 0) return null
+        val sc = minOf(box.width.toFloat() / b.width, box.height.toFloat() / b.height)
+        return Matrix().apply { postScale(sc, sc); postTranslate((box.width - b.width * sc) / 2f, (box.height - b.height * sc) / 2f) }
+    }
+    /** Thermal-pixel → screen mapping for the current mode (raw fit in Thermal mode, aligned otherwise). */
+    fun screenMatrix(w: Float, h: Float): Matrix =
+        if (mode == ViewMode.THERMAL && tv.bitmap != null) rawFitMatrix()!!.apply { preScale(tv.bitmap!!.width.toFloat() / tv.tw, tv.bitmap!!.height.toFloat() / tv.th) }
+        else align.matrix(w, h, tv.tw, tv.th, dist)
+
     fun thermalMatrix(): Matrix? {
         val b = tv.bitmap ?: return null
         if (box.width == 0) return null
@@ -294,7 +306,7 @@ fun ThermalScreen(thermal: ThermalController) {
 
     fun spotTemp(p: Offset): Float? {
         val c = tv.celsius ?: return null
-        val m = align.matrix(box.width.toFloat(), box.height.toFloat(), tv.tw, tv.th, dist)
+        val m = screenMatrix(box.width.toFloat(), box.height.toFloat())
         val inv = Matrix(); if (!m.invert(inv)) return null
         val pts = floatArrayOf(p.x, p.y); inv.mapPoints(pts)
         val x = pts[0].toInt(); val y = pts[1].toInt()
@@ -316,6 +328,21 @@ fun ThermalScreen(thermal: ThermalController) {
                     MediaSaver.saveBitmap(ctx, "${ts}_thermal.png", bmp, png = true)
                     val fused = MediaSaver.fuse(jpeg, rot, bmp, v.tw, v.th, snapAlign, snapDist, snapOpacity)
                     MediaSaver.saveBitmap(ctx, "${ts}_fused.jpg", fused, png = false)
+                    // separate channels: aligned thermal (transparent where hidden/outside), hidden mask, depth
+                    val dm = depthMap.get(); val st = v.stats; val cc = v.celsius
+                    if (dm != null && st != null && cc != null && snapAlign.stereo == null) {
+                        val wp = DepthWarp()
+                        val aligned = wp.render(cc, v.tw, v.th, st.lo, st.hi, thermal.palette, dm, snapAlign, snapDist, false)
+                        MediaSaver.saveBitmap(ctx, "${ts}_thermal_aligned.png", aligned, png = true)
+                        val mask = android.graphics.Bitmap.createBitmap(IntArray(wp.outW * wp.outH) { if (wp.hiddenMask[it].toInt() != 0) -1 else 0xFF000000.toInt() }, wp.outW, wp.outH, android.graphics.Bitmap.Config.ARGB_8888)
+                        MediaSaver.saveBitmap(ctx, "${ts}_hidden_mask.png", mask, png = true)
+                    }
+                    if (dm != null) {
+                        MediaSaver.saveBitmap(ctx, "${ts}_depth_vis.png", depthBitmap(dm), png = true)
+                        MediaSaver.newRaw(ctx, "${ts}_depth_m_${DepthEstimator.W}x${DepthEstimator.H}.f32").second.use { os ->
+                            val bb = java.nio.ByteBuffer.allocate(dm.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN); dm.forEach { bb.putFloat(it) }; os.write(bb.array())
+                        }
+                    }
                     v.celsius?.let { c ->
                         val meta = JSONObject().put("alignment", snapAlign.toJson()).put("distance_m", if (snapDist.isInfinite()) -1 else snapDist)
                             .put("oriented", true).put("calibrated", v.calibrated).put("rgb_rotation", rot)
@@ -356,6 +383,11 @@ fun ThermalScreen(thermal: ThermalController) {
                         .put("phone", android.os.Build.MODEL)
                         .put("camera_calibration", camInfo?.toJson() ?: JSONObject())
                     ThermalStreamWriter(MediaSaver.newRaw(ctx, "${n}_thermal.tfr", dir).second, 256, 192, meta).use { it.write(f.timestampNs, f.celsius) }
+                    depthMap.get()?.let { dm ->
+                        MediaSaver.newRaw(ctx, "${n}_depth_m_${DepthEstimator.W}x${DepthEstimator.H}.f32", dir).second.use { os ->
+                            val bb = java.nio.ByteBuffer.allocate(dm.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN); dm.forEach { bb.putFloat(it) }; os.write(bb.array())
+                        }
+                    }
                     pairCount++
                 } catch (e: Exception) { toast(ctx, "Pair save failed: ${e.message}") }
             }
@@ -430,6 +462,8 @@ fun ThermalScreen(thermal: ThermalController) {
                 }
                 val wb = warped
                 if (depthMode) { /* depth views: no thermal layer */ }
+                else if (mode == ViewMode.THERMAL) { val rm = rawFitMatrix(); val rb = tv.bitmap
+                    if (rm != null && rb != null) drawIntoCanvas { it.nativeCanvas.drawBitmap(rb, rm, android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)) } }
                 else if (mode != ViewMode.CAMERA && wb != null) drawIntoCanvas { c ->
                     val p = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
                     p.alpha = if (mode == ViewMode.THERMAL) 255 else (opacity * 255).toInt()
@@ -442,7 +476,7 @@ fun ThermalScreen(thermal: ThermalController) {
                 // hottest / coldest markers
                 val st = tv.stats
                 if (st != null && box.width > 0) {
-                    val am = align.matrix(size.width, size.height, tv.tw, tv.th, dist)
+                    val am = screenMatrix(size.width, size.height)
                     fun mark(idx: Int, col: Color, t: Float) {
                         val pt = floatArrayOf(idx % tv.tw + 0.5f, idx / tv.tw + 0.5f); am.mapPoints(pt)
                         drawCircle(col, 12f, Offset(pt[0], pt[1]), style = androidx.compose.ui.graphics.drawscope.Stroke(4f))
