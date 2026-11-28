@@ -14,7 +14,7 @@ android {
 
     defaultConfig {
         applicationId = "com.mohit.thermal"
-        minSdk = 26
+        minSdk = 29  // MediaStore RELATIVE_PATH, scoped storage
         targetSdk = 35
         versionCode = buildNumber
         versionName = "0.1.$buildNumber"
@@ -50,4 +50,9 @@ dependencies {
     implementation(libs.compose.material3)
     implementation(libs.compose.material.icons)
     debugImplementation(libs.compose.ui.tooling)
+    implementation(libs.camerax.core)
+    implementation(libs.camerax.camera2)
+    implementation(libs.camerax.lifecycle)
+    implementation(libs.camerax.view)
+    implementation(libs.camerax.video)
 }

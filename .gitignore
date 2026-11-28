@@ -8,3 +8,9 @@ android/local.properties
 .idea/
 *.iml
 .DS_Store
+
+# never commit captures or thermal data
+*.tfr
+dataset/
+captures/
+*.npy

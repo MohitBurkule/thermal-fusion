@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- HIK HikCamera (HTI HT-203U / HT-105): 0x2BDF / 0x0102 -->
+    <usb-device vendor-id="11231" product-id="258" />
+</resources>
