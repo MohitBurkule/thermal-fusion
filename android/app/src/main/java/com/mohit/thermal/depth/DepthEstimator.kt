@@ -58,21 +58,13 @@ class DepthEstimator(private val ctx: Context) {
                 fun opts(f: OrtSession.SessionOptions.() -> Unit) = OrtSession.SessionOptions().apply {
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT); f()
                 }
-                // NNAPI compiles the model for the accelerator on load; that can take minutes or hang → 20 s limit.
-                status.value = "loading (NNAPI)"
-                val nnapi = java.util.concurrent.FutureTask {
-                    e.createSession(modelFile.absolutePath, opts {
-                        setIntraOpNumThreads(threads)
-                        addNnapi(java.util.EnumSet.of(ai.onnxruntime.providers.NNAPIFlags.USE_FP16))
-                    })
-                }
-                thread(name = "depth-nnapi", isDaemon = true) { nnapi.run() }
-                session = runCatching { nnapi.get(20, java.util.concurrent.TimeUnit.SECONDS).also { backend = "NNAPI(fp16)" } }
-                    .onFailure { errs += if (it is java.util.concurrent.TimeoutException) "NNAPI: took >20 s, skipped" else "NNAPI: ${(it.cause ?: it).message?.take(80)}" }
-                    .getOrNull()
+                // NNAPI was tried in build 12/13: >20 s compile on Pixel 10 and it kept the CPU busy afterwards → not used.
+                session = null
                     ?: runCatching {
                         status.value = "loading (XNNPACK)"
-                        e.createSession(modelFile.absolutePath, opts {
+                        // ALL_OPT fuses nodes into forms XNNPACK rejects ("Invalid model. Node input …") → BASIC_OPT
+                        e.createSession(modelFile.absolutePath, OrtSession.SessionOptions().apply {
+                            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
                             setIntraOpNumThreads(1); addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
                         }).also { backend = "XNNPACK×$threads" }
                     }.onFailure { errs += "XNNPACK: ${it.message?.take(80)}" }.getOrNull()
