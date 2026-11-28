@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import kotlin.concurrent.thread
 
@@ -44,6 +46,10 @@ class DepthEstimator(private val ctx: Context) {
     @Volatile var anchorMs = 0L; private set
 
     private val zipFile = File(ctx.filesDir, "zipdepth_288x384.onnx")
+    private val zipTflite = File(ctx.filesDir, "zipdepth_288x384_float16.tflite")
+    private var gpu: org.tensorflow.lite.Interpreter? = null          // ZipDepth on the GPU (LiteRT GPU delegate)
+    private val gpuIn = ByteBuffer.allocateDirect(W * H * 3 * 4).order(ByteOrder.nativeOrder())
+    private val gpuOut = ByteBuffer.allocateDirect(W * H * 4).order(ByteOrder.nativeOrder())
     private val daFile = File(ctx.filesDir, "da2_metric_210x280.onnx")
     private var env: OrtEnvironment? = null
     private var zip: OrtSession? = null
@@ -61,9 +67,8 @@ class DepthEstimator(private val ctx: Context) {
         if (status.value == "downloading" || zip != null) return
         thread(name = "depth-prepare") {
             try {
-                listOf(zipFile to "zipdepth_288x384.onnx", daFile to "da2_metric_210x280.onnx").forEachIndexed { i, (f, name) ->
-                    if (!(f.exists() && f.length() > 5_000_000)) download(BASE + name, f, i, 2)
-                }
+                listOf(zipTflite to "zipdepth_288x384_float16.tflite", zipFile to "zipdepth_288x384.onnx", daFile to "da2_metric_210x280.onnx")
+                    .forEachIndexed { i, (f, name) -> if (!(f.exists() && f.length() > 5_000_000)) download(BASE + name, f, i, 3) }
                 listOf("depth_anything_v2.tflite", "da2_metric_280x378.onnx").forEach { File(ctx.filesDir, it).delete() }
                 status.value = "loading"
                 val e = OrtEnvironment.getEnvironment()
@@ -74,12 +79,26 @@ class DepthEstimator(private val ctx: Context) {
                 env = e
                 zip = e.createSession(zipFile.absolutePath, opts(n))
                 da = e.createSession(daFile.absolutePath, opts(2))      // background anchor: leave cores for ZipDepth
-                backend = "ZipDepth CPU×$n + DA2 anchor"
+                gpu = tryGpu()
+                backend = (if (gpu != null) "ZipDepth GPU" else "ZipDepth CPU×$n") + " + DA2 anchor"
                 status.value = "ready"
             } catch (t: Throwable) {
                 Log.e(TAG, "prepare failed", t); status.value = "error: ${t.message}"
             }
         }
+    }
+
+    /** ZipDepth (fp16 TFLite) on the GPU via the LiteRT GPU delegate; null (+ reason) if the GPU refuses. */
+    private fun tryGpu(): org.tensorflow.lite.Interpreter? = try {
+        val compat = org.tensorflow.lite.gpu.CompatibilityList()
+        if (!compat.isDelegateSupportedOnThisDevice) { backendErrors = "GPU: delegate reports this device unsupported"; null }
+        else {
+            val o = compat.bestOptionsForThisDevice.apply { setPrecisionLossAllowed(true) }
+            org.tensorflow.lite.Interpreter(zipTflite, org.tensorflow.lite.Interpreter.Options().addDelegate(org.tensorflow.lite.gpu.GpuDelegate(o)))
+                .also { it.run(gpuIn.apply { rewind() }, gpuOut.apply { rewind() }) }      // warm-up compiles GPU kernels now
+        }
+    } catch (t: Throwable) {
+        Log.w(TAG, "GPU delegate failed", t); backendErrors = "GPU: ${(t.cause ?: t).message?.take(120)}"; null
     }
 
     private fun download(url: String, dst: File, i: Int, n: Int) {
@@ -108,14 +127,23 @@ class DepthEstimator(private val ctx: Context) {
         val bmp = Bitmap.createScaledBitmap(frame, W, H, true)
         bmp.getPixels(px, 0, W, 0, 0, W, H)
         val plane = W * H
-        for (i in 0 until plane) {                                  // ZipDepth normalises internally: plain 0..1 RGB
-            val p = px[i]
-            zipIn[i] = ((p shr 16) and 0xFF) / 255f
-            zipIn[plane + i] = ((p shr 8) and 0xFF) / 255f
-            zipIn[2 * plane + i] = (p and 0xFF) / 255f
-        }
-        val d = OnnxTensor.createTensor(e, FloatBuffer.wrap(zipIn), longArrayOf(1, 3, H.toLong(), W.toLong())).use { inp ->
-            s.run(mapOf("image" to inp)).use { out -> (out[0] as OnnxTensor).floatBuffer.let { fb -> FloatArray(plane).also { fb.get(it) } } }
+        val g = gpu
+        val d: FloatArray = if (g != null) {
+            gpuIn.rewind()                                          // NHWC, plain 0..1 RGB (normalised inside the model)
+            for (p in px) { gpuIn.putFloat(((p shr 16) and 0xFF) / 255f); gpuIn.putFloat(((p shr 8) and 0xFF) / 255f); gpuIn.putFloat((p and 0xFF) / 255f) }
+            gpuIn.rewind(); gpuOut.rewind()
+            g.run(gpuIn, gpuOut)
+            gpuOut.rewind(); FloatArray(plane).also { gpuOut.asFloatBuffer().get(it) }
+        } else {
+            for (i in 0 until plane) {                              // ZipDepth normalises internally: plain 0..1 RGB
+                val p = px[i]
+                zipIn[i] = ((p shr 16) and 0xFF) / 255f
+                zipIn[plane + i] = ((p shr 8) and 0xFF) / 255f
+                zipIn[2 * plane + i] = (p and 0xFF) / 255f
+            }
+            OnnxTensor.createTensor(e, FloatBuffer.wrap(zipIn), longArrayOf(1, 3, H.toLong(), W.toLong())).use { inp ->
+                s.run(mapOf("image" to inp)).use { out -> (out[0] as OnnxTensor).floatBuffer.let { fb -> FloatArray(plane).also { fb.get(it) } } }
+            }
         }
         val now = System.currentTimeMillis()
         if (!anchorBusy && now - lastAnchor > ANCHOR_MS) {
