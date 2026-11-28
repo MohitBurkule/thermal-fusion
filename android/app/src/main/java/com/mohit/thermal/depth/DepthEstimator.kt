@@ -5,6 +5,9 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
@@ -15,22 +18,24 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import kotlin.concurrent.thread
 
+/** Metric depth map: metres, row-major, [h] rows x [w] cols, covering the whole (portrait 3:4) camera frame. */
+class DepthMap(val z: FloatArray, val w: Int, val h: Int)
+
 /**
  * Hybrid on-device depth:
- *  • ZipDepth (6.1M-param CNN, MIT, github.com/fabiotosi92/ZipDepth) runs on EVERY frame at 288x384 → relative
- *    inverse depth d (~3.5x cheaper than Depth-Anything at 210x280, 0.92 agreement on our pairs).
- *  • Depth-Anything-V2 Metric-Indoor-Small runs every [ANCHOR_MS] in the background at 210x280 → metres; each run
- *    refits the per-scene conversion 1/Z = a·d + b (the scale varies ~2.5x between scenes, so it must be live).
- * Output of [estimate]: metric depth in metres, H rows x W cols (288x384 grid).
- * Models are downloaded once from the repo's models-1 release.
+ *  • ZipDepth (6.1M-param CNN, MIT, github.com/fabiotosi92/ZipDepth) on every depth frame, at a user-selectable
+ *    resolution, on the GPU (LiteRT GPU delegate, fp16 TFLite) with ONNX-Runtime CPU fallback → relative inverse depth.
+ *  • Depth-Anything-V2 Metric-Indoor-Small every [ANCHOR_MS] in the background (210x280) → refits 1/Z = a·d + b.
+ * Rate-limited to [maxFps] so the SoC doesn't heat up and throttle; buffers are reused (no per-frame garbage).
  */
 class DepthEstimator(private val ctx: Context) {
+    data class Res(val w: Int, val h: Int) { val label get() = "${w}×${h}"; val tag get() = "${w}x${h}" }
+
     companion object {
-        const val W = 288
-        const val H = 384
+        val RESOLUTIONS = listOf(Res(192, 256), Res(288, 384), Res(384, 512), Res(480, 640))
         private const val DA_W = 210
         private const val DA_H = 280
-        private const val DA_SCALE = 0.676f          // 210x280 DA2 vs full-res reference (calibration was built on that)
+        private const val DA_SCALE = 0.676f
         private const val ANCHOR_MS = 2000L
         private const val TAG = "Depth"
         private const val BASE = "https://github.com/MohitBurkule/thermal-fusion/releases/download/models-1/"
@@ -44,45 +49,65 @@ class DepthEstimator(private val ctx: Context) {
     @Volatile var backend = ""; private set
     @Volatile var backendErrors = ""; private set
     @Volatile var anchorMs = 0L; private set
+    /** Average ms of the first 20 frames after (re)loading; lets Settings show throttling ("now X vs start Y"). */
+    @Volatile var startMs = 0L; private set
+    @Volatile var maxFps = 10
+    @Volatile var res: Res = RESOLUTIONS[1]; private set
 
-    private val zipFile = File(ctx.filesDir, "zipdepth_288x384.onnx")
-    private val zipTflite = File(ctx.filesDir, "zipdepth_288x384_float16.tflite")
-    private var gpu: org.tensorflow.lite.Interpreter? = null          // ZipDepth on the GPU (LiteRT GPU delegate)
-    @Volatile private var gpuTried = false                         // GPU delegate must live on the thread that runs it
-    private var cpuThreads = 4
-    private val gpuIn = ByteBuffer.allocateDirect(W * H * 3 * 4).order(ByteOrder.nativeOrder())
-    private val gpuOut = ByteBuffer.allocateDirect(W * H * 4).order(ByteOrder.nativeOrder())
-    private val daFile = File(ctx.filesDir, "da2_metric_210x280.onnx")
     private var env: OrtEnvironment? = null
-    private var zip: OrtSession? = null
+    private var cpu: OrtSession? = null
     private var da: OrtSession? = null
-    private val zipIn = FloatArray(3 * W * H)
-    private val px = IntArray(W * H)
+    private var gpu: org.tensorflow.lite.Interpreter? = null
+    @Volatile private var gpuTried = false           // the GPU delegate must be created on the thread that runs it
+    @Volatile private var loaded: Res? = null
+    private var cpuThreads = 4
 
-    // live conversion 1/Z = a·d + b  (initial values: global fit over 77 indoor scenes)
+    // reusable buffers (reallocated only when the resolution changes)
+    private var px = IntArray(0); private var chw = FloatArray(0); private var dBuf = FloatArray(0)
+    private var gpuIn: ByteBuffer = ByteBuffer.allocateDirect(4); private var gpuOut: ByteBuffer = ByteBuffer.allocateDirect(4)
+    private var scaled: Bitmap? = null
+    private val daPx = IntArray(DA_W * DA_H); private val daIn = FloatArray(3 * DA_W * DA_H)
+    private var daBmp: Bitmap? = null
+
     @Volatile private var a = 7.81f
     @Volatile private var b = 0.215f
     @Volatile private var lastAnchor = 0L
     @Volatile private var anchorBusy = false
+    private var lastRun = 0L
+    private var frames = 0; private var sumMs = 0L
 
-    fun prepare() {
-        if (status.value == "downloading" || zip != null) return
+    private fun files(r: Res) = File(ctx.filesDir, "zipdepth_${r.tag}_float16.tflite") to File(ctx.filesDir, "zipdepth_${r.tag}.onnx")
+    private val daFile = File(ctx.filesDir, "da2_metric_210x280.onnx")
+
+    /** Load (downloading if needed) the given resolution; safe to call again to switch. */
+    fun prepare(r: Res = res) {
+        if (status.value == "downloading" || status.value == "loading") return
+        if (loaded == r && cpu != null) return
+        res = r
         thread(name = "depth-prepare") {
             try {
-                listOf(zipTflite to "zipdepth_288x384_float16.tflite", zipFile to "zipdepth_288x384.onnx", daFile to "da2_metric_210x280.onnx")
+                val (tfl, onnx) = files(r)
+                listOf(tfl to "zipdepth_${r.tag}_float16.tflite", onnx to "zipdepth_${r.tag}.onnx", daFile to "da2_metric_210x280.onnx")
                     .forEachIndexed { i, (f, name) -> if (!(f.exists() && f.length() > 5_000_000)) download(BASE + name, f, i, 3) }
                 listOf("depth_anything_v2.tflite", "da2_metric_280x378.onnx").forEach { File(ctx.filesDir, it).delete() }
                 status.value = "loading"
                 val e = OrtEnvironment.getEnvironment()
                 val n = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-                fun opts(t: Int) = OrtSession.SessionOptions().apply {
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT); setIntraOpNumThreads(t)
+                fun opts(t: Int) = OrtSession.SessionOptions().apply { setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT); setIntraOpNumThreads(t) }
+                env = e; cpuThreads = n
+                synchronized(this) {
+                    cpu?.close(); cpu = e.createSession(onnx.absolutePath, opts(n))
+                    if (da == null) da = e.createSession(daFile.absolutePath, opts(2))
+                    val plane = r.w * r.h
+                    px = IntArray(plane); chw = FloatArray(3 * plane); dBuf = FloatArray(plane)
+                    gpuIn = ByteBuffer.allocateDirect(plane * 3 * 4).order(ByteOrder.nativeOrder())
+                    gpuOut = ByteBuffer.allocateDirect(plane * 4).order(ByteOrder.nativeOrder())
+                    scaled = Bitmap.createBitmap(r.w, r.h, Bitmap.Config.ARGB_8888)
+                    gpuTried = false                                 // (re)create the GPU interpreter on the camera thread
+                    frames = 0; sumMs = 0; startMs = 0
+                    loaded = r
                 }
-                env = e
-                zip = e.createSession(zipFile.absolutePath, opts(n))
-                da = e.createSession(daFile.absolutePath, opts(2))      // background anchor: leave cores for ZipDepth
-                cpuThreads = n
-                backend = "ZipDepth CPU×$n + DA2 anchor"          // GPU is set up on the camera thread (first frame)
+                backend = "ZipDepth CPU×$n + DA2 anchor"
                 status.value = "ready"
             } catch (t: Throwable) {
                 Log.e(TAG, "prepare failed", t); status.value = "error: ${t.message}"
@@ -90,14 +115,14 @@ class DepthEstimator(private val ctx: Context) {
         }
     }
 
-    /** ZipDepth (fp16 TFLite) on the GPU via the LiteRT GPU delegate; null (+ reason) if the GPU refuses. */
-    private fun tryGpu(): org.tensorflow.lite.Interpreter? = try {
+    private fun tryGpu(r: Res): org.tensorflow.lite.Interpreter? = try {
+        gpu?.close(); gpu = null
         val compat = org.tensorflow.lite.gpu.CompatibilityList()
         if (!compat.isDelegateSupportedOnThisDevice) { backendErrors = "GPU: delegate reports this device unsupported"; null }
         else {
             val o = compat.bestOptionsForThisDevice.apply { setPrecisionLossAllowed(true) }
-            org.tensorflow.lite.Interpreter(zipTflite, org.tensorflow.lite.Interpreter.Options().addDelegate(org.tensorflow.lite.gpu.GpuDelegate(o)))
-                .also { it.run(gpuIn.apply { rewind() }, gpuOut.apply { rewind() }) }      // warm-up compiles GPU kernels now
+            org.tensorflow.lite.Interpreter(files(r).first, org.tensorflow.lite.Interpreter.Options().addDelegate(org.tensorflow.lite.gpu.GpuDelegate(o)))
+                .also { gpuIn.rewind(); gpuOut.rewind(); it.run(gpuIn, gpuOut) }
         }
     } catch (t: Throwable) {
         Log.w(TAG, "GPU delegate failed", t); backendErrors = "GPU: ${(t.cause ?: t).message?.take(120)}"; null
@@ -122,78 +147,76 @@ class DepthEstimator(private val ctx: Context) {
         tmp.renameTo(dst)
     }
 
-    /** Metric depth (m) for an upright portrait frame on the W x H grid, or null if not ready. */
-    fun estimate(frame: Bitmap): FloatArray? {
-        val s = zip ?: return null; val e = env ?: return null
-        val t0 = System.nanoTime()
-        val bmp = Bitmap.createScaledBitmap(frame, W, H, true)
-        bmp.getPixels(px, 0, W, 0, 0, W, H)
-        val plane = W * H
-        if (!gpuTried) {
-            gpuTried = true; gpu = tryGpu()
-            backend = (if (gpu != null) "ZipDepth GPU" else "ZipDepth CPU×$cpuThreads") + " + DA2 anchor"
-        }
-        val g = gpu
-        val d: FloatArray = if (g != null) {
-            gpuIn.rewind()                                          // NHWC, plain 0..1 RGB (normalised inside the model)
-            for (p in px) { gpuIn.putFloat(((p shr 16) and 0xFF) / 255f); gpuIn.putFloat(((p shr 8) and 0xFF) / 255f); gpuIn.putFloat((p and 0xFF) / 255f) }
-            gpuIn.rewind(); gpuOut.rewind()
-            g.run(gpuIn, gpuOut)
-            gpuOut.rewind(); FloatArray(plane).also { gpuOut.asFloatBuffer().get(it) }
-        } else {
-            for (i in 0 until plane) {                              // ZipDepth normalises internally: plain 0..1 RGB
-                val p = px[i]
-                zipIn[i] = ((p shr 16) and 0xFF) / 255f
-                zipIn[plane + i] = ((p shr 8) and 0xFF) / 255f
-                zipIn[2 * plane + i] = (p and 0xFF) / 255f
-            }
-            OnnxTensor.createTensor(e, FloatBuffer.wrap(zipIn), longArrayOf(1, 3, H.toLong(), W.toLong())).use { inp ->
-                s.run(mapOf("image" to inp)).use { out -> (out[0] as OnnxTensor).floatBuffer.let { fb -> FloatArray(plane).also { fb.get(it) } } }
-            }
-        }
+    /** Metric depth for an upright portrait frame, or null if not ready / rate-limited (caller keeps the last map). */
+    fun estimate(frame: Bitmap): DepthMap? = synchronized(this) {
+        val r = loaded ?: return null; val s = cpu ?: return null; val e = env ?: return null
         val now = System.currentTimeMillis()
-        if (!anchorBusy && now - lastAnchor > ANCHOR_MS) {
-            anchorBusy = true; lastAnchor = now
-            anchor(frame.copy(Bitmap.Config.ARGB_8888, false), d.copyOf())
+        if (now - lastRun < 1000L / maxFps.coerceAtLeast(1)) return null
+        lastRun = now
+        val t0 = System.nanoTime()
+        if (!gpuTried) {
+            gpuTried = true; gpu = tryGpu(r)
+            backend = (if (gpu != null) "ZipDepth GPU" else "ZipDepth CPU×$cpuThreads") + " ${r.label} + DA2 anchor"
         }
+        val sb = scaled!!
+        Canvas(sb).drawBitmap(frame, null, Rect(0, 0, r.w, r.h), Paint(Paint.FILTER_BITMAP_FLAG))   // no new bitmap per frame
+        sb.getPixels(px, 0, r.w, 0, 0, r.w, r.h)
+        val plane = r.w * r.h
+        val g = gpu
+        if (g != null) {
+            gpuIn.rewind()
+            for (p in px) { gpuIn.putFloat(((p shr 16) and 0xFF) / 255f); gpuIn.putFloat(((p shr 8) and 0xFF) / 255f); gpuIn.putFloat((p and 0xFF) / 255f) }
+            gpuIn.rewind(); gpuOut.rewind(); g.run(gpuIn, gpuOut); gpuOut.rewind(); gpuOut.asFloatBuffer().get(dBuf)
+        } else {
+            for (i in 0 until plane) {
+                val p = px[i]
+                chw[i] = ((p shr 16) and 0xFF) / 255f; chw[plane + i] = ((p shr 8) and 0xFF) / 255f; chw[2 * plane + i] = (p and 0xFF) / 255f
+            }
+            OnnxTensor.createTensor(e, FloatBuffer.wrap(chw), longArrayOf(1, 3, r.h.toLong(), r.w.toLong())).use { inp ->
+                s.run(mapOf("image" to inp)).use { out -> (out[0] as OnnxTensor).floatBuffer.get(dBuf) }
+            }
+        }
+        if (!anchorBusy && now - lastAnchor > ANCHOR_MS) { anchorBusy = true; lastAnchor = now; anchor(frame, dBuf.copyOf(), r) }
         val aa = a; val bb = b
-        val z = FloatArray(plane) { 1f / (aa * d[it] + bb).coerceAtLeast(1f / 30f) }
+        val z = FloatArray(plane) { 1f / (aa * dBuf[it] + bb).coerceAtLeast(1f / 30f) }
         lastMs = (System.nanoTime() - t0) / 1_000_000
-        return z
+        if (frames < 20) { frames++; sumMs += lastMs; if (frames == 20) startMs = sumMs / 20 }
+        return DepthMap(z, r.w, r.h)
     }
 
-    /** Background: metric DA2 on this frame → least-squares fit of 1/Z against ZipDepth's d on a sparse grid. */
-    private fun anchor(frame: Bitmap, d: FloatArray) = thread(name = "depth-anchor") {
-        try {
-            val s = da ?: return@thread; val e = env ?: return@thread
-            val t0 = System.nanoTime()
-            val bmp = Bitmap.createScaledBitmap(frame, DA_W, DA_H, true)
-            val p = IntArray(DA_W * DA_H); bmp.getPixels(p, 0, DA_W, 0, 0, DA_W, DA_H)
-            val pl = DA_W * DA_H; val x = FloatArray(3 * pl)
-            for (i in 0 until pl) {
-                val c = p[i]
-                x[i] = (((c shr 16) and 0xFF) / 255f - MEAN[0]) / STD[0]
-                x[pl + i] = (((c shr 8) and 0xFF) / 255f - MEAN[1]) / STD[1]
-                x[2 * pl + i] = ((c and 0xFF) / 255f - MEAN[2]) / STD[2]
-            }
-            val z = OnnxTensor.createTensor(e, FloatBuffer.wrap(x), longArrayOf(1, 3, DA_H.toLong(), DA_W.toLong())).use { inp ->
-                s.run(mapOf("image" to inp)).use { out -> (out[0] as OnnxTensor).floatBuffer.let { fb -> FloatArray(pl).also { fb.get(it) } } }
-            }
-            var n = 0; var sx = 0.0; var sy = 0.0; var sxx = 0.0; var sxy = 0.0
-            for (yy in 4 until DA_H - 4 step 4) for (xx in 4 until DA_W - 4 step 4) {
-                val zm = z[yy * DA_W + xx] * DA_SCALE; if (zm < 0.15f || zm > 30f) continue
-                val dz = d[(yy * H / DA_H) * W + (xx * W / DA_W)].toDouble()
-                val iy = 1.0 / zm
-                n++; sx += dz; sy += iy; sxx += dz * dz; sxy += dz * iy
-            }
-            val den = n * sxx - sx * sx
-            if (n > 100 && den > 1e-12) {
-                val na = ((n * sxy - sx * sy) / den).toFloat(); val nb = ((sy - na * sx) / n).toFloat()
-                if (na > 0f) { a = 0.5f * a + 0.5f * na; b = 0.5f * b + 0.5f * nb }
-            }
-            anchorMs = (System.nanoTime() - t0) / 1_000_000
-        } catch (t: Throwable) {
-            Log.w(TAG, "anchor failed", t); backendErrors = "anchor: ${t.message?.take(80)}"
-        } finally { anchorBusy = false }
+    private fun anchor(frame: Bitmap, d: FloatArray, r: Res) {
+        val bmp = (daBmp ?: Bitmap.createBitmap(DA_W, DA_H, Bitmap.Config.ARGB_8888).also { daBmp = it })
+        Canvas(bmp).drawBitmap(frame, null, Rect(0, 0, DA_W, DA_H), Paint(Paint.FILTER_BITMAP_FLAG))
+        bmp.getPixels(daPx, 0, DA_W, 0, 0, DA_W, DA_H)
+        thread(name = "depth-anchor") {
+            try {
+                val s = da ?: return@thread; val e = env ?: return@thread
+                val t0 = System.nanoTime(); val pl = DA_W * DA_H
+                for (i in 0 until pl) {
+                    val c = daPx[i]
+                    daIn[i] = (((c shr 16) and 0xFF) / 255f - MEAN[0]) / STD[0]
+                    daIn[pl + i] = (((c shr 8) and 0xFF) / 255f - MEAN[1]) / STD[1]
+                    daIn[2 * pl + i] = ((c and 0xFF) / 255f - MEAN[2]) / STD[2]
+                }
+                val z = FloatArray(pl)
+                OnnxTensor.createTensor(e, FloatBuffer.wrap(daIn), longArrayOf(1, 3, DA_H.toLong(), DA_W.toLong())).use { inp ->
+                    s.run(mapOf("image" to inp)).use { out -> (out[0] as OnnxTensor).floatBuffer.get(z) }
+                }
+                var n = 0; var sx = 0.0; var sy = 0.0; var sxx = 0.0; var sxy = 0.0
+                for (yy in 4 until DA_H - 4 step 4) for (xx in 4 until DA_W - 4 step 4) {
+                    val zm = z[yy * DA_W + xx] * DA_SCALE; if (zm < 0.15f || zm > 30f) continue
+                    val dz = d[(yy * r.h / DA_H) * r.w + (xx * r.w / DA_W)].toDouble(); val iy = 1.0 / zm
+                    n++; sx += dz; sy += iy; sxx += dz * dz; sxy += dz * iy
+                }
+                val den = n * sxx - sx * sx
+                if (n > 100 && den > 1e-12) {
+                    val na = ((n * sxy - sx * sy) / den).toFloat(); val nb = ((sy - na * sx) / n).toFloat()
+                    if (na > 0f) { a = 0.5f * a + 0.5f * na; b = 0.5f * b + 0.5f * nb }
+                }
+                anchorMs = (System.nanoTime() - t0) / 1_000_000
+            } catch (t: Throwable) {
+                Log.w(TAG, "anchor failed", t); backendErrors = "anchor: ${t.message?.take(80)}"
+            } finally { anchorBusy = false }
+        }
     }
 }

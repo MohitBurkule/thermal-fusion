@@ -94,6 +94,7 @@ import com.mohit.thermal.align.AutoAlign
 import com.mohit.thermal.capture.MediaSaver
 import com.mohit.thermal.capture.CameraIntrinsics
 import com.mohit.thermal.depth.DepthEstimator
+import com.mohit.thermal.depth.DepthMap
 import com.mohit.thermal.depth.DepthWarp
 import com.mohit.thermal.capture.ThermalStreamWriter
 import com.mohit.thermal.render.Palette
@@ -129,9 +130,9 @@ class MainActivity : ComponentActivity() {
 
 enum class ViewMode(val label: String) { FUSION("Fusion"), THERMAL("Thermal"), CAMERA("Camera"), DEPTH("Depth"), CAM_DEPTH("Cam+Depth") }
 
-/** Depth map (metres, DepthEstimator.H x W) → colour bitmap: near = warm, far = cool, log scale 0.3–6 m. */
-private fun depthBitmap(d: FloatArray): android.graphics.Bitmap {
-    val w = DepthEstimator.W; val h = DepthEstimator.H
+/** Depth map (metres) → colour bitmap: near = warm, far = cool, log scale 0.3–6 m. */
+private fun depthBitmap(m: DepthMap): android.graphics.Bitmap {
+    val w = m.w; val h = m.h; val d = m.z
     val lut = Palette.RAINBOW.lut
     val lo = kotlin.math.ln(0.3f); val hi = kotlin.math.ln(6f)
     val px = IntArray(w * h) { i ->
@@ -166,13 +167,16 @@ fun ThermalScreen(thermal: ThermalController) {
     val camInfo = remember { CameraIntrinsics.read(ctx) }
     val depthStatus by depthEst.status.collectAsState()
     val depthProgress by depthEst.progress.collectAsState()
-    val depthMap = remember { java.util.concurrent.atomic.AtomicReference<FloatArray?>(null) }
+    val depthMap = remember { java.util.concurrent.atomic.AtomicReference<DepthMap?>(null) }
+    var depthRes by remember { mutableStateOf(DepthEstimator.RESOLUTIONS.firstOrNull { it.tag == prefs.getString("depthRes", "288x384") } ?: DepthEstimator.RESOLUTIONS[1]) }
+    var depthFps by remember { mutableStateOf(prefs.getInt("depthFps", 10)) }
     val depthVersion = remember { kotlinx.coroutines.flow.MutableStateFlow(0) }
     val depthVer by depthVersion.collectAsState()
     var depthBmp by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     val warp = remember { DepthWarp() }
     var warped by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(depthOn) { if (depthOn) depthEst.prepare() }
+    LaunchedEffect(depthOn, depthRes) { if (depthOn) depthEst.prepare(depthRes) }
+    LaunchedEffect(depthFps) { depthEst.maxFps = depthFps }
     val depthActive = remember { java.util.concurrent.atomic.AtomicBoolean(false) }   // read by the camera thread
     LaunchedEffect(depthOn, depthStatus) { depthActive.set(depthOn && depthStatus == "ready"); if (!depthOn) depthMap.set(null) }
     var box by remember { mutableStateOf(IntSize.Zero) }
@@ -277,11 +281,11 @@ fun ThermalScreen(thermal: ThermalController) {
     }
 
     fun depthAt(p: Offset): Float? {
-        val d = depthMap.get() ?: return null
+        val m = depthMap.get() ?: return null
         if (box.width == 0) return null
-        val x = (p.x / box.width * DepthEstimator.W).toInt().coerceIn(0, DepthEstimator.W - 1)
-        val y = (p.y / box.height * DepthEstimator.H).toInt().coerceIn(0, DepthEstimator.H - 1)
-        return d[y * DepthEstimator.W + x]
+        val x = (p.x / box.width * m.w).toInt().coerceIn(0, m.w - 1)
+        val y = (p.y / box.height * m.h).toInt().coerceIn(0, m.h - 1)
+        return m.z[y * m.w + x]
     }
 
     /** Thermal-only view: the raw thermal image fitted to the viewport (no alignment, warp, gaps or hatching). */
@@ -339,8 +343,8 @@ fun ThermalScreen(thermal: ThermalController) {
                     }
                     if (dm != null) {
                         MediaSaver.saveBitmap(ctx, "${ts}_depth_vis.png", depthBitmap(dm), png = true)
-                        MediaSaver.newRaw(ctx, "${ts}_depth_m_${DepthEstimator.W}x${DepthEstimator.H}.f32").second.use { os ->
-                            val bb = java.nio.ByteBuffer.allocate(dm.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN); dm.forEach { bb.putFloat(it) }; os.write(bb.array())
+                        MediaSaver.newRaw(ctx, "${ts}_depth_m_${dm.w}x${dm.h}.f32").second.use { os ->
+                            val bb = java.nio.ByteBuffer.allocate(dm.z.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN); dm.z.forEach { bb.putFloat(it) }; os.write(bb.array())
                         }
                     }
                     v.celsius?.let { c ->
@@ -384,8 +388,8 @@ fun ThermalScreen(thermal: ThermalController) {
                         .put("camera_calibration", camInfo?.toJson() ?: JSONObject())
                     ThermalStreamWriter(MediaSaver.newRaw(ctx, "${n}_thermal.tfr", dir).second, 256, 192, meta).use { it.write(f.timestampNs, f.celsius) }
                     depthMap.get()?.let { dm ->
-                        MediaSaver.newRaw(ctx, "${n}_depth_m_${DepthEstimator.W}x${DepthEstimator.H}.f32", dir).second.use { os ->
-                            val bb = java.nio.ByteBuffer.allocate(dm.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN); dm.forEach { bb.putFloat(it) }; os.write(bb.array())
+                        MediaSaver.newRaw(ctx, "${n}_depth_m_${dm.w}x${dm.h}.f32", dir).second.use { os ->
+                            val bb = java.nio.ByteBuffer.allocate(dm.z.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN); dm.z.forEach { bb.putFloat(it) }; os.write(bb.array())
                         }
                     }
                     pairCount++
@@ -595,6 +599,16 @@ fun ThermalScreen(thermal: ThermalController) {
                 }
                 Text("Depth model: $depthStatus" + (if (depthStatus == "ready") " · ${depthEst.backend} · ${depthEst.lastMs} ms/frame (scale refresh ${depthEst.anchorMs} ms every 2 s)" else "") +
                      (if (depthStatus == "ready") " · hidden ${(warp.hiddenFraction * 100).roundToInt()}%" else ""))
+                if (depthEst.startMs > 0) Text("Depth now ${depthEst.lastMs} ms vs ${depthEst.startMs} ms at start" +
+                    (if (depthEst.lastMs > depthEst.startMs * 1.5) " — slowing (phone heating up?) → lower resolution or rate" else ""), fontSize = 12.sp)
+                Text("Depth resolution (higher = sharper, slower):", fontSize = 13.sp)
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DepthEstimator.RESOLUTIONS.forEach { r -> FilterChip(depthRes == r, { depthRes = r; prefs.edit().putString("depthRes", r.tag).apply() }, { Text(r.label, fontSize = 12.sp) }) }
+                }
+                Text("Depth updates per second (lower = cooler phone):", fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(3, 5, 10, 15, 25).forEach { f -> FilterChip(depthFps == f, { depthFps = f; prefs.edit().putInt("depthFps", f).apply() }, { Text("$f", fontSize = 12.sp) }) }
+                }
                 if (depthEst.backendErrors.isNotEmpty()) Text("Accelerators unavailable: ${depthEst.backendErrors}", fontSize = 11.sp)
                 Text(camInfo?.let { ci ->
                     if (ci.valid) "Phone camera ${ci.cameraId}: factory calibration fx %.0f fy %.0f cx %.0f cy %.0f (active %dx%d)%s".format(
