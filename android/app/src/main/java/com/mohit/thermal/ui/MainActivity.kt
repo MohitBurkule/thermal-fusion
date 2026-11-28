@@ -153,6 +153,13 @@ fun ThermalScreen(thermal: ThermalController) {
     val status by thermal.status.collectAsState()
     val tv by thermal.view.collectAsState()
 
+    val importCal = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) runCatching {
+            val text = ctx.contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
+            align = store.importStereo(text)
+            toast(ctx, "Stereo calibration loaded: baseline %.0f mm, RMS %.2f px".format(align.stereo!!.baselineMm, align.stereo!!.rmsPx))
+        }.onFailure { toast(ctx, "Not a valid calibration.json: ${it.message}") }
+    }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { camGranted = it[Manifest.permission.CAMERA] == true }
     LaunchedEffect(Unit) { if (!camGranted) permLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)) }
     LaunchedEffect(palette) { thermal.palette = palette }
@@ -351,7 +358,8 @@ fun ThermalScreen(thermal: ThermalController) {
                 }
             }
             if (calibrating) Text(
-                "ALIGN: point at a warm object ${fmtDist(dist)} away. Drag / pinch / twist the thermal layer until edges match.",
+                if (align.stereo != null) "Stereo calibration active — only distance changes the overlay. Remove it in Settings to align by hand."
+                else "ALIGN: point at a warm object ${fmtDist(dist)} away. Drag / pinch / twist the thermal layer until edges match.",
                 color = Color.Yellow, fontSize = 13.sp, modifier = Modifier.align(UiAlign.TopCenter).background(Color(0x99000000)).padding(8.dp),
             )
         }
@@ -420,6 +428,13 @@ fun ThermalScreen(thermal: ThermalController) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Phone: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
                 Text("Alignment is saved per phone model. Status: $status")
+                val sc = align.stereo
+                Text(if (sc != null) "Stereo calibration: baseline %.0f mm, RMS %.2f px".format(sc.baselineMm, sc.rmsPx)
+                     else "No stereo calibration (using manual alignment). Make one with tools/calibrate_stereo.py.")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton({ importCal.launch(arrayOf("application/json", "text/plain", "*/*")) }) { Text("Import calibration.json") }
+                    if (sc != null) TextButton({ align = store.clearStereo() }) { Text("Remove") }
+                }
                 UpdateCard(always = true)
             }
         },

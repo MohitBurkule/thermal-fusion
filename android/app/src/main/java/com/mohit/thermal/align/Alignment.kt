@@ -28,9 +28,15 @@ data class Alignment(
     val mirror: Boolean = false,
     val parX: Float = 0f,          // parallax shift (view-width fractions) per 1/m
     val parY: Float = 0f,          // parallax shift (view-height fractions) per 1/m
+    val stereo: StereoCal? = null, // when present, replaces the 2-D model with the calibrated stereo homography
 ) {
     /** Matrix mapping thermal pixel coords (tw x th, already rotated/mirrored by AutoAlign.orient) → view pixels at distance [zMeters]. */
     fun matrix(viewW: Float, viewH: Float, tw: Int, th: Int, zMeters: Float): Matrix {
+        stereo?.let { sc ->
+            val h = sc.homography(viewW, viewH, zMeters)
+            // calibration K refers to sc.thW x sc.thH; scale if the oriented frame differs
+            return Matrix().apply { setValues(h); preScale(sc.thW.toFloat() / tw, sc.thH.toFloat() / th) }
+        }
         val inv = if (zMeters.isInfinite() || zMeters <= 0f) 0f else 1f / zMeters
         val cxPx = (cx + parX * inv) * viewW
         val cyPx = (cy + parY * inv) * viewH
@@ -46,6 +52,7 @@ data class Alignment(
     fun toJson() = JSONObject().apply {
         put("cx", cx); put("cy", cy); put("widthFrac", widthFrac); put("rotationDeg", rotationDeg)
         put("quarterTurns", quarterTurns); put("mirror", mirror); put("parX", parX); put("parY", parY)
+        stereo?.let { put("stereo", JSONObject(it.json)) }
     }
 
     companion object {
@@ -54,6 +61,56 @@ data class Alignment(
             j.optDouble("rotationDeg", 0.0).toFloat(), j.optInt("quarterTurns", 0), j.optBoolean("mirror", false),
             j.optDouble("parX", 0.0).toFloat(), j.optDouble("parY", 0.0).toFloat(),
         )
+    }
+}
+
+/**
+ * Full stereo calibration from tools/calibrate_stereo.py (OpenCV): intrinsics of both cameras and the rigid
+ * transform thermal → phone camera. With it, the thermal→photo mapping for a scene plane at depth Z is the
+ * plane-induced homography  H(Z) = K_rgb · (R + T·nᵀ / Z) · K_th⁻¹,  n = (0,0,1) — exact for any distance.
+ * Lens distortion is not applied to the live overlay (small at this FOV); the PC tools undistort for analysis.
+ */
+data class StereoCal(
+    val kTh: DoubleArray,        // 3x3 row-major, thermal pixels (oriented image, tw x th)
+    val thW: Int, val thH: Int,
+    val kRgbNorm: DoubleArray,   // 3x3 row-major, normalised by photo width/height (resolution-independent)
+    val r: DoubleArray,          // 3x3 row-major
+    val t: DoubleArray,          // metres
+    val quarterTurns: Int, val mirror: Boolean,
+    val rmsPx: Double, val baselineMm: Double,
+    val json: String,
+) {
+    /** 3x3 homography (row-major) thermal px → view px, view = photo FOV scaled to [viewW] x [viewH]. */
+    fun homography(viewW: Float, viewH: Float, zMeters: Float): FloatArray {
+        val z = if (zMeters.isInfinite() || zMeters <= 0f) 1e6 else zMeters.toDouble()
+        val kr = doubleArrayOf(kRgbNorm[0] * viewW, 0.0, kRgbNorm[2] * viewW, 0.0, kRgbNorm[4] * viewH, kRgbNorm[5] * viewH, 0.0, 0.0, 1.0)
+        val m = r.copyOf(); m[2] += t[0] / z; m[5] += t[1] / z; m[8] += t[2] / z       // R + T·nᵀ/Z
+        val h = mul(mul(kr, m), inv3(kTh))
+        return FloatArray(9) { (h[it] / h[8]).toFloat() }
+    }
+
+    companion object {
+        fun parse(text: String): StereoCal {
+            val j = JSONObject(text)
+            fun mat(a: org.json.JSONArray) = DoubleArray(9) { a.getJSONArray(it / 3).getDouble(it % 3) }
+            val th = j.getJSONObject("thermal"); val rgb = j.getJSONObject("rgb")
+            val o = th.optJSONObject("orientation")
+            return StereoCal(
+                mat(th.getJSONArray("K")), th.getJSONArray("size").getInt(0), th.getJSONArray("size").getInt(1),
+                mat(rgb.getJSONArray("K_normalized")), mat(j.getJSONArray("R")),
+                DoubleArray(3) { j.getJSONArray("T_m").getDouble(it) },
+                o?.optInt("quarterTurns", 0) ?: 0, o?.optBoolean("mirror", false) ?: false,
+                j.optDouble("stereo_rms_px", Double.NaN), j.optDouble("baseline_mm", Double.NaN), text,
+            )
+        }
+        private fun mul(a: DoubleArray, b: DoubleArray) = DoubleArray(9) { i -> (0..2).sumOf { k -> a[i / 3 * 3 + k] * b[k * 3 + i % 3] } }
+        private fun inv3(m: DoubleArray): DoubleArray {
+            val a = m[0]; val b = m[1]; val c = m[2]; val d = m[3]; val e = m[4]; val f = m[5]; val g = m[6]; val h = m[7]; val i = m[8]
+            val det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+            return doubleArrayOf((e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det,
+                (f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det,
+                (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det)
+        }
     }
 }
 
@@ -112,11 +169,24 @@ class AlignmentStore(ctx: Context) {
     private val prefs = ctx.getSharedPreferences("alignment", Context.MODE_PRIVATE)
     private val key = "model:" + Build.MANUFACTURER + "/" + Build.MODEL
 
-    fun load(): Alignment = prefs.getString(key, null)?.let { runCatching { Alignment.fromJson(JSONObject(it)) }.getOrNull() }
-        ?: PhoneGeometry.defaultForThisPhone()
+    fun load(): Alignment {
+        val base = prefs.getString(key, null)?.let { runCatching { Alignment.fromJson(JSONObject(it)) }.getOrNull() }
+            ?: PhoneGeometry.defaultForThisPhone()
+        val sc = prefs.getString("$key:stereo", null)?.let { runCatching { StereoCal.parse(it) }.getOrNull() }
+        return if (sc != null) base.copy(stereo = sc, quarterTurns = sc.quarterTurns, mirror = sc.mirror) else base
+    }
+
+    /** Import a calibration.json from tools/calibrate_stereo.py; throws if it doesn't parse. */
+    fun importStereo(text: String): Alignment {
+        StereoCal.parse(text)
+        prefs.edit().putString("$key:stereo", text).apply()
+        return load()
+    }
+
+    fun clearStereo(): Alignment { prefs.edit().remove("$key:stereo").apply(); return load() }
 
     fun save(a: Alignment) = prefs.edit().putString(key, a.toJson().toString()).apply()
-    fun reset(): Alignment { prefs.edit().remove(key).apply(); return load() }
+    fun reset(): Alignment { prefs.edit().remove(key).apply(); return load() }  // keeps an imported stereo calibration
 
     var distanceM: Float
         get() = prefs.getFloat("distance", 1.5f)

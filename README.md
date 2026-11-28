@@ -21,6 +21,15 @@ The app updates itself after that.
 - **Export pairs**: phone photo + the thermal frame closest in time, every N seconds → `Documents/ThermalFusion/pairs/`.
   Read `.tfr` files on a PC with `tools/read_tfr.py`.
 
+## Stereo calibration (professional alignment)
+1. Print `tools/make_target.py` output (A4 checkerboard, 9x6 inner corners) at 100%, tape it to cardboard.
+2. Warm it ~20 s (hair dryer / lamp) so the ink shows in thermal; turn on **Export pairs** and move the board
+   through 15–25 poses (tilted, near/far, all corners of the frame).
+3. Copy `Documents/ThermalFusion/pairs/<session>` to a PC and run
+   `python tools/calibrate_stereo.py <session> --cols 9 --rows 6 --square <measured mm> --preview check.jpg`.
+4. Copy `calibration.json` to the phone, then Settings → **Import calibration.json**.
+The overlay then uses the plane-induced homography `H(Z) = K_rgb (R + T nᵀ/Z) K_th⁻¹`; only distance remains free.
+
 ## Credits
 Protocol: [Krastanov/ht-203u-linux](https://github.com/Krastanov/ht-203u-linux). Verified on firmware 4.09.
 Built from [android-app-template](https://github.com/MohitBurkule/android-app-template).
