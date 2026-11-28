@@ -23,6 +23,23 @@ object AutoAlign {
      * @param celsius thermal frame 256x192 (already rotated/mirrored like the display, see [orient])
      * @return best distance in metres (may be +Inf) and its score
      */
+    /** Range used by continuous tracking: closer than 0.3 m or beyond 5 m were almost always false locks. */
+    val TRACK_CANDIDATES: FloatArray = CANDIDATES.filter { it in 0.3f..5f }.toFloatArray()
+
+    /**
+     * Best distance plus the score of [current], so callers can apply hysteresis.
+     * Returns (bestZ, bestScore, currentScore).
+     */
+    fun bestWithCurrent(luma: ByteArray, lw: Int, lh: Int, celsius: FloatArray, tw: Int, th: Int, a: Alignment,
+                        current: Float, candidates: FloatArray = TRACK_CANDIDATES): Triple<Float, Float, Float> {
+        val tg = gradMag(celsius, tw, th)
+        val lg = gradMagLuma(luma, lw, lh)
+        var bz = Float.NaN; var bs = -2f
+        for (z in candidates) { val s = score(tg, tw, th, lg, lw, lh, a, z); if (s > bs) { bs = s; bz = z } }
+        val cs = score(tg, tw, th, lg, lw, lh, a, current)
+        return Triple(bz, bs, cs)
+    }
+
     fun bestDistance(luma: ByteArray, lw: Int, lh: Int, celsius: FloatArray, tw: Int, th: Int, a: Alignment): Pair<Float, Float> {
         val tg = gradMag(celsius, tw, th)
         val lg = gradMagLuma(luma, lw, lh)

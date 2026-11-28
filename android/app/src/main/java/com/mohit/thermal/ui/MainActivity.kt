@@ -188,16 +188,44 @@ fun ThermalScreen(thermal: ThermalController) {
         onDispose { runCatching { fut.get().unbindAll() } }
     }
 
-    // Continuous auto-distance (1 Hz) when enabled
+    // Continuous auto-distance, smoothed:
+    //  * every 0.5 s find the best distance in 0.3–5 m,
+    //  * accept it only if it beats the current distance's score by a clear margin (hysteresis),
+    //  * take the median of the last 5 accepted estimates (drops one-off false locks),
+    //  * glide towards it in 1/Z (parallax is linear in 1/Z) at ~30 fps instead of snapping.
+    var autoTarget by remember { mutableFloatStateOf(Float.NaN) }
     LaunchedEffect(autoTrack) {
+        val recent = ArrayDeque<Float>()
         while (autoTrack) {
             val l = luma.get(); val v = thermal.view.value
+            val cur = if (dist.isInfinite()) 5f else dist.coerceIn(0.3f, 5f)
             if (l != null && v.celsius != null) {
-                val (z, _) = withContext(Dispatchers.Default) { AutoAlign.bestDistance(l.first, l.second, l.third, v.celsius, v.tw, v.th, align) }
-                if (!z.isNaN()) { dist = z; store.distanceM = if (z.isInfinite()) 1000f else z }
+                val (bz, bs, cs) = withContext(Dispatchers.Default) {
+                    AutoAlign.bestWithCurrent(l.first, l.second, l.third, v.celsius, v.tw, v.th, align, cur)
+                }
+                if (!bz.isNaN() && bs > 0.05f && bs > cs + 0.03f) {
+                    recent.addLast(bz); while (recent.size > 5) recent.removeFirst()
+                } else {
+                    recent.addLast(cur); while (recent.size > 5) recent.removeFirst()
+                }
+                autoTarget = recent.sorted()[recent.size / 2]
             }
-            delay(1000)
+            delay(500)
         }
+        autoTarget = Float.NaN
+    }
+    LaunchedEffect(autoTrack) {
+        while (autoTrack) {
+            val tgt = autoTarget
+            if (!tgt.isNaN()) {
+                val now = if (dist.isInfinite()) 1f / 5f else 1f / dist
+                val goal = 1f / tgt
+                val next = now + (goal - now) * 0.12f          // ~0.4 s time constant at 30 fps
+                dist = (1f / next).coerceIn(0.3f, 5f)
+            }
+            delay(33)
+        }
+        store.distanceM = if (dist.isInfinite()) 1000f else dist
     }
 
     fun thermalMatrix(): Matrix? {
