@@ -597,7 +597,7 @@ fun ThermalScreen(thermal: ThermalController) {
                     Spacer(Modifier.width(8.dp))
                     Text("Show areas hidden from the thermal camera (hatched)")
                 }
-                Text("Depth model: $depthStatus" + (if (depthStatus == "ready") " · ${depthEst.backend} · ${depthEst.lastMs} ms/frame (scale refresh ${depthEst.anchorMs} ms every 2 s)" else "") +
+                Text("Depth model: $depthStatus" + (if (depthStatus == "ready") " · ${depthEst.backend} · ${depthEst.lastMs} ms/frame (metre-scale refresh ${depthEst.anchorMs} ms every 6 s)" else "") +
                      (if (depthStatus == "ready") " · hidden ${(warp.hiddenFraction * 100).roundToInt()}%" else ""))
                 if (depthEst.startMs > 0) Text("Depth now ${depthEst.lastMs} ms vs ${depthEst.startMs} ms at start" +
                     (if (depthEst.lastMs > depthEst.startMs * 1.5) " — slowing (phone heating up?) → lower resolution or rate" else ""), fontSize = 12.sp)

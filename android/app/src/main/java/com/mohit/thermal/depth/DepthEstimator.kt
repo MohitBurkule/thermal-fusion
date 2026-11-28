@@ -26,6 +26,7 @@ class DepthMap(val z: FloatArray, val w: Int, val h: Int)
  *  • ZipDepth (6.1M-param CNN, MIT, github.com/fabiotosi92/ZipDepth) on every depth frame, at a user-selectable
  *    resolution, on the GPU (LiteRT GPU delegate, fp16 TFLite) with ONNX-Runtime CPU fallback → relative inverse depth.
  *  • Depth-Anything-V2 Metric-Indoor-Small every [ANCHOR_MS] in the background (210x280) → refits 1/Z = a·d + b.
+ *    It runs on 1 thread at low priority so it never competes with the per-frame model.
  * Rate-limited to [maxFps] so the SoC doesn't heat up and throttle; buffers are reused (no per-frame garbage).
  */
 class DepthEstimator(private val ctx: Context) {
@@ -36,7 +37,7 @@ class DepthEstimator(private val ctx: Context) {
         private const val DA_W = 210
         private const val DA_H = 280
         private const val DA_SCALE = 0.676f
-        private const val ANCHOR_MS = 2000L
+        private const val ANCHOR_MS = 6000L        // metric-scale refresh (DA2 is heavy; scene scale changes slowly)
         private const val TAG = "Depth"
         private const val BASE = "https://github.com/MohitBurkule/thermal-fusion/releases/download/models-1/"
         private val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
@@ -97,7 +98,7 @@ class DepthEstimator(private val ctx: Context) {
                 env = e; cpuThreads = n
                 synchronized(this) {
                     cpu?.close(); cpu = e.createSession(onnx.absolutePath, opts(n))
-                    if (da == null) da = e.createSession(daFile.absolutePath, opts(2))
+                    if (da == null) da = e.createSession(daFile.absolutePath, opts(1))
                     val plane = r.w * r.h
                     px = IntArray(plane); chw = FloatArray(3 * plane); dBuf = FloatArray(plane)
                     gpuIn = ByteBuffer.allocateDirect(plane * 3 * 4).order(ByteOrder.nativeOrder())
@@ -115,18 +116,30 @@ class DepthEstimator(private val ctx: Context) {
         }
     }
 
-    private fun tryGpu(r: Res): org.tensorflow.lite.Interpreter? = try {
+    /**
+     * ZipDepth via LiteRT: GPU delegate first — WITHOUT the CompatibilityList allow-list, which doesn't know the
+     * Tensor G5 PowerVR GPU yet — then LiteRT CPU with XNNPACK (much faster than ONNX Runtime for this CNN).
+     */
+    private fun tryGpu(r: Res): org.tensorflow.lite.Interpreter? {
         gpu?.close(); gpu = null
-        val compat = org.tensorflow.lite.gpu.CompatibilityList()
-        if (!compat.isDelegateSupportedOnThisDevice) { backendErrors = "GPU: delegate reports this device unsupported"; null }
-        else {
-            val o = compat.bestOptionsForThisDevice.apply { setPrecisionLossAllowed(true) }
-            org.tensorflow.lite.Interpreter(files(r).first, org.tensorflow.lite.Interpreter.Options().addDelegate(org.tensorflow.lite.gpu.GpuDelegate(o)))
-                .also { gpuIn.rewind(); gpuOut.rewind(); it.run(gpuIn, gpuOut) }
-        }
-    } catch (t: Throwable) {
-        Log.w(TAG, "GPU delegate failed", t); backendErrors = "GPU: ${(t.cause ?: t).message?.take(120)}"; null
+        val errs = mutableListOf<String>()
+        try {
+            val o = org.tensorflow.lite.gpu.GpuDelegate.Options().apply {
+                setPrecisionLossAllowed(true)
+                setInferencePreference(org.tensorflow.lite.gpu.GpuDelegate.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
+            }
+            val it = org.tensorflow.lite.Interpreter(files(r).first, org.tensorflow.lite.Interpreter.Options().addDelegate(org.tensorflow.lite.gpu.GpuDelegate(o)))
+            gpuIn.rewind(); gpuOut.rewind(); it.run(gpuIn, gpuOut)
+            usedGpu = true; backendErrors = ""; return it
+        } catch (t: Throwable) { Log.w(TAG, "GPU delegate failed", t); errs += "GPU: ${(t.cause ?: t).message?.take(120)}" }
+        try {
+            val it = org.tensorflow.lite.Interpreter(files(r).first, org.tensorflow.lite.Interpreter.Options().apply { setNumThreads(cpuThreads); setUseXNNPACK(true) })
+            gpuIn.rewind(); gpuOut.rewind(); it.run(gpuIn, gpuOut)
+            usedGpu = false; backendErrors = errs.joinToString("; "); return it
+        } catch (t: Throwable) { errs += "LiteRT CPU: ${(t.cause ?: t).message?.take(80)}" }
+        backendErrors = errs.joinToString("; "); return null
     }
+    @Volatile private var usedGpu = false
 
     private fun download(url: String, dst: File, i: Int, n: Int) {
         status.value = "downloading"
@@ -156,7 +169,7 @@ class DepthEstimator(private val ctx: Context) {
         val t0 = System.nanoTime()
         if (!gpuTried) {
             gpuTried = true; gpu = tryGpu(r)
-            backend = (if (gpu != null) "ZipDepth GPU" else "ZipDepth CPU×$cpuThreads") + " ${r.label} + DA2 anchor"
+            backend = when { gpu == null -> "ZipDepth ONNX CPU×$cpuThreads"; usedGpu -> "ZipDepth GPU"; else -> "ZipDepth LiteRT CPU×$cpuThreads (XNNPACK)" } + " ${r.label} + DA2 anchor"
         }
         val sb = scaled!!
         Canvas(sb).drawBitmap(frame, null, Rect(0, 0, r.w, r.h), Paint(Paint.FILTER_BITMAP_FLAG))   // no new bitmap per frame
@@ -188,7 +201,7 @@ class DepthEstimator(private val ctx: Context) {
         val bmp = (daBmp ?: Bitmap.createBitmap(DA_W, DA_H, Bitmap.Config.ARGB_8888).also { daBmp = it })
         Canvas(bmp).drawBitmap(frame, null, Rect(0, 0, DA_W, DA_H), Paint(Paint.FILTER_BITMAP_FLAG))
         bmp.getPixels(daPx, 0, DA_W, 0, 0, DA_W, DA_H)
-        thread(name = "depth-anchor") {
+        thread(name = "depth-anchor", priority = Thread.MIN_PRIORITY) {
             try {
                 val s = da ?: return@thread; val e = env ?: return@thread
                 val t0 = System.nanoTime(); val pl = DA_W * DA_H
