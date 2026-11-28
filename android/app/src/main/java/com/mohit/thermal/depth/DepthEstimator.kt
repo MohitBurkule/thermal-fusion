@@ -31,6 +31,8 @@ class DepthEstimator(private val ctx: Context) {
     val status = MutableStateFlow("missing")
     val progress = MutableStateFlow(0f)
     @Volatile var lastMs = 0L; private set
+    /** "GPU" or "CPU" once loaded. */
+    @Volatile var backend = ""; private set
 
     private val modelFile = File(ctx.filesDir, "depth_anything_v2.tflite")
     private var interp: Interpreter? = null
@@ -46,14 +48,26 @@ class DepthEstimator(private val ctx: Context) {
         thread(name = "depth-prepare") {
             try {
                 if (!isDownloaded()) download()
-                val opts = Interpreter.Options().apply { setNumThreads(4); setUseXNNPACK(true) }
-                interp = Interpreter(modelFile, opts)
+                interp = tryGpu() ?: Interpreter(modelFile, Interpreter.Options().apply { setNumThreads(4); setUseXNNPACK(true) })
+                    .also { backend = "CPU" }
                 status.value = "ready"
             } catch (e: Exception) {
                 Log.e(TAG, "prepare failed", e)
                 status.value = "error: ${e.message}"
             }
         }
+    }
+
+    /** GPU delegate (much faster on Pixel); null if unsupported → caller falls back to CPU. */
+    private fun tryGpu(): Interpreter? = try {
+        val compat = org.tensorflow.lite.gpu.CompatibilityList()
+        if (!compat.isDelegateSupportedOnThisDevice) null else {
+            val gpuOpts = compat.bestOptionsForThisDevice.apply { setPrecisionLossAllowed(true) }   // fp16 math
+            Interpreter(modelFile, Interpreter.Options().addDelegate(org.tensorflow.lite.gpu.GpuDelegate(gpuOpts)))
+                .also { backend = "GPU" }
+        }
+    } catch (e: Throwable) {
+        Log.w(TAG, "GPU delegate unavailable, using CPU", e); null
     }
 
     private fun download() {

@@ -509,7 +509,7 @@ fun ThermalScreen(thermal: ThermalController) {
                     Spacer(Modifier.width(8.dp))
                     Text("Show areas hidden from the thermal camera (hatched)")
                 }
-                Text("Depth model: $depthStatus" + (if (depthStatus == "ready") " · ${depthEst.lastMs} ms/frame" else "") +
+                Text("Depth model: $depthStatus" + (if (depthStatus == "ready") " · ${depthEst.backend} ${depthEst.lastMs} ms/frame" else "") +
                      (if (depthStatus == "ready") " · hidden ${(warp.hiddenFraction * 100).roundToInt()}%" else ""))
                 UpdateCard(always = true)
             }
