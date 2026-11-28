@@ -124,7 +124,7 @@ class DepthEstimator(private val ctx: Context) {
         gpu?.close(); gpu = null
         val errs = mutableListOf<String>()
         if (!gpuDisabled) for (backendName in listOf("OPENCL", "OPENGL")) {
-            if (backendName in gpuFailed) continue
+            if (gpuFailed.containsKey(backendName)) continue
             try {
                 gpuStage = backendName
                 val cache = File(ctx.cacheDir, "gpu-cache").apply { mkdirs() }
