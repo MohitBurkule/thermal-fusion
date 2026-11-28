@@ -123,15 +123,25 @@ class DepthEstimator(private val ctx: Context) {
     private fun tryGpu(r: Res): org.tensorflow.lite.Interpreter? {
         gpu?.close(); gpu = null
         val errs = mutableListOf<String>()
-        if (!gpuDisabled) try {
-            val o = org.tensorflow.lite.gpu.GpuDelegate.Options().apply {
-                setPrecisionLossAllowed(true)
-                setInferencePreference(org.tensorflow.lite.gpu.GpuDelegate.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
+        if (!gpuDisabled) for (backendName in listOf("OPENCL", "OPENGL")) {
+            if (backendName in gpuFailed) continue
+            try {
+                gpuStage = backendName
+                val cache = File(ctx.cacheDir, "gpu-cache").apply { mkdirs() }
+                val o = org.tensorflow.lite.gpu.GpuDelegateFactory.Options().apply {
+                    setPrecisionLossAllowed(true)
+                    setInferencePreference(org.tensorflow.lite.gpu.GpuDelegateFactory.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
+                    setForceBackend(org.tensorflow.lite.gpu.GpuDelegateFactory.Options.GpuBackend.valueOf(backendName))
+                    setSerializationParams(cache.absolutePath, "zipdepth-${r.tag}-$backendName")   // compile once, reuse
+                }
+                val it = org.tensorflow.lite.Interpreter(files(r).first, org.tensorflow.lite.Interpreter.Options().addDelegate(org.tensorflow.lite.gpu.GpuDelegate(o)))
+                gpuIn.rewind(); gpuOut.rewind(); it.run(gpuIn, gpuOut)
+                usedGpu = true; gpuBackend = backendName; backendErrors = gpuFailNote(); return it
+            } catch (t: Throwable) {
+                Log.w(TAG, "GPU $backendName failed", t); gpuFailed[backendName] = (t.cause ?: t).message?.take(100) ?: t.toString()
             }
-            val it = org.tensorflow.lite.Interpreter(files(r).first, org.tensorflow.lite.Interpreter.Options().addDelegate(org.tensorflow.lite.gpu.GpuDelegate(o)))
-            gpuIn.rewind(); gpuOut.rewind(); it.run(gpuIn, gpuOut)
-            usedGpu = true; backendErrors = ""; return it
-        } catch (t: Throwable) { Log.w(TAG, "GPU delegate failed", t); errs += "GPU: ${(t.cause ?: t).message?.take(120)}" }
+        }
+        errs += gpuFailNote()
         try {
             val it = org.tensorflow.lite.Interpreter(files(r).first, org.tensorflow.lite.Interpreter.Options().apply { setNumThreads(cpuThreads); setUseXNNPACK(true) })
             gpuIn.rewind(); gpuOut.rewind(); it.run(gpuIn, gpuOut)
@@ -140,6 +150,11 @@ class DepthEstimator(private val ctx: Context) {
         backendErrors = errs.joinToString("; "); return null
     }
     @Volatile private var usedGpu = false
+    @Volatile var gpuBackend = ""; private set
+    @Volatile private var gpuStage = ""
+    /** Remembered GPU failures (backend → reason) so a later reload doesn't hide them. */
+    private val gpuFailed = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private fun gpuFailNote() = gpuFailed.entries.joinToString("; ") { "GPU ${it.key}: ${it.value}" }
 
     // ---- dedicated worker: the camera thread never waits on depth; a watchdog rescues a hung GPU setup ----
     /** Called on the worker thread with each new depth map. */
@@ -174,10 +189,12 @@ class DepthEstimator(private val ctx: Context) {
         while (true) {
             Thread.sleep(1000)
             val st = gpuInitStart
-            if (st > 0 && System.currentTimeMillis() - st > 15_000) {
-                Log.w(TAG, "GPU setup hung >15 s — abandoning it, restarting worker on CPU")
-                gpuDisabled = true; gpuInitStart = 0L; gpu = null; gpuTried = false
-                backendErrors = "GPU: setup took >15 s on this device, using CPU"
+            if (st > 0 && System.currentTimeMillis() - st > 90_000) {
+                Log.w(TAG, "GPU setup ($gpuStage) hung >90 s — abandoning it, restarting worker")
+                gpuFailed[gpuStage.ifEmpty { "OPENCL" }] = "setup took >90 s (hung)"
+                gpuInitStart = 0L; gpu = null; gpuTried = false
+                if (gpuFailed.size >= 2) gpuDisabled = true                 // both backends failed → CPU only
+                backendErrors = gpuFailNote()
                 status.value = "ready"
                 startWorker()                                       // old worker is stuck in native code; ignore it
             }
@@ -212,11 +229,11 @@ class DepthEstimator(private val ctx: Context) {
         val t0 = System.nanoTime()
         if (!gpuTried) {
             gpuTried = true
-            if (!gpuDisabled) { gpuInitStart = System.currentTimeMillis(); status.value = "loading (GPU ${r.label})" }
+            if (!gpuDisabled) { gpuInitStart = System.currentTimeMillis(); status.value = "loading (GPU ${r.label}: compiling kernels, first run only, up to 90 s)" }
             gpu = tryGpu(r)
             gpuInitStart = 0L
             if (status.value.startsWith("loading (GPU")) status.value = "ready"
-            backend = when { gpu == null -> "ZipDepth ONNX CPU×$cpuThreads"; usedGpu -> "ZipDepth GPU"; else -> "ZipDepth LiteRT CPU×$cpuThreads (XNNPACK)" } + " ${r.label} + DA2 anchor"
+            backend = when { gpu == null -> "ZipDepth ONNX CPU×$cpuThreads"; usedGpu -> "ZipDepth GPU ($gpuBackend)"; else -> "ZipDepth LiteRT CPU×$cpuThreads (XNNPACK)" } + " ${r.label} + DA2 anchor"
         }
         val sb = scaled!!
         Canvas(sb).drawBitmap(frame, null, Rect(0, 0, r.w, r.h), Paint(Paint.FILTER_BITMAP_FLAG))   // no new bitmap per frame
