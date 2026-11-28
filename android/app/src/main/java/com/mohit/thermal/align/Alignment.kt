@@ -87,6 +87,19 @@ data class PhoneGeometry(
         val PIXEL_10_PRO_XL = PhoneGeometry("Pixel 10 Pro XL", 82f, camToThermalDownMm = 150f, camToThermalRightMm = 15f)
         val GENERIC = PhoneGeometry("Generic phone", 80f, camToThermalDownMm = 140f, camToThermalRightMm = 0f)
 
+        /**
+         * Measured on a real Pixel 10 Pro XL + HT-203U (in-app calibration at 1.5 m, 2026-11-28): the thermal view
+         * covers ~65% of the main camera's width, offset right/down, rotated one quarter turn. Used as the default
+         * on that model instead of the spec-derived estimate above.
+         */
+        val PIXEL_10_PRO_XL_MEASURED = Alignment(
+            cx = 0.4696f, cy = 0.6098f, widthFrac = 0.6548f, rotationDeg = 2.25f, quarterTurns = 1, mirror = false,
+            parX = 0.01438f, parY = 0.10785f,
+        )
+
+        fun defaultForThisPhone(): Alignment =
+            if (Build.MODEL.contains("Pixel 10 Pro XL", ignoreCase = true)) PIXEL_10_PRO_XL_MEASURED else forThisPhone().defaultAlignment()
+
         fun forThisPhone(): PhoneGeometry =
             if (Build.MODEL.contains("Pixel 10 Pro XL", ignoreCase = true)) PIXEL_10_PRO_XL else GENERIC
 
@@ -100,7 +113,7 @@ class AlignmentStore(ctx: Context) {
     private val key = "model:" + Build.MANUFACTURER + "/" + Build.MODEL
 
     fun load(): Alignment = prefs.getString(key, null)?.let { runCatching { Alignment.fromJson(JSONObject(it)) }.getOrNull() }
-        ?: PhoneGeometry.forThisPhone().defaultAlignment()
+        ?: PhoneGeometry.defaultForThisPhone()
 
     fun save(a: Alignment) = prefs.edit().putString(key, a.toJson().toString()).apply()
     fun reset(): Alignment { prefs.edit().remove(key).apply(); return load() }
