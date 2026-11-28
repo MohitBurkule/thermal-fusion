@@ -145,13 +145,13 @@ data class PhoneGeometry(
         val GENERIC = PhoneGeometry("Generic phone", 80f, camToThermalDownMm = 140f, camToThermalRightMm = 0f)
 
         /**
-         * Fitted for Pixel 10 Pro XL + HT-203U from a hot-mug distance sweep plus annotated scenes (185 point pairs,
-         * 0.9–4 m, depths from the same on-device depth model): median error 3.0% of the frame vs 6.3% for the
-         * earlier hand alignment (far objects 2.3% vs 10.6%). Used as the default on that model.
+         * Fitted for Pixel 10 Pro XL + HT-203U from far + NEAR hot-mug sweeps and annotated scenes (227 point pairs,
+         * the near sweep using the phone's own depth maps). Near objects 4.1% vs 9.8% before, hand-held/person scenes
+         * 5.7% vs 7.4%, far unchanged (4.5%). Used as the default on that model.
          */
         val PIXEL_10_PRO_XL_MEASURED = Alignment(
-            cx = 0.5049f, cy = 0.4474f, widthFrac = 0.6194f, rotationDeg = 0.165f,
-            quarterTurns = 1, mirror = false, parX = -0.0136f, parY = 0.2803f,
+            cx = 0.5022f, cy = 0.4234f, widthFrac = 0.5828f, rotationDeg = -0.701f,
+            quarterTurns = 1, mirror = false, parX = -0.0091f, parY = 0.3754f,
         )
 
         fun defaultForThisPhone(): Alignment =
@@ -166,7 +166,7 @@ data class PhoneGeometry(
 
 /** Per-phone-model persistence: calibration is shared by every unit of the same model. */
 class AlignmentStore(ctx: Context) {
-    companion object { const val CAL_VERSION = 2 }
+    companion object { const val CAL_VERSION = 3 }
     private val prefs = ctx.getSharedPreferences("alignment", Context.MODE_PRIVATE)
     private val key = "model:" + Build.MANUFACTURER + "/" + Build.MODEL
 
