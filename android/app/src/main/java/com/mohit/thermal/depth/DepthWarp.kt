@@ -20,6 +20,8 @@ class DepthWarp(val outW: Int = 270, val outH: Int = 360) {
     private val ws = FloatArray(outW * outH)
     private var bmp: Bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
     var hiddenFraction = 0f; private set
+    /** Occlusion safety margin in thermal pixels (0 = exact test). */
+    var ghostGuard = 4
     /** 1 where the last render found the surface hidden from the thermal camera (outW x outH). */
     val hiddenMask = ByteArray(outW * outH)
 
@@ -49,6 +51,16 @@ class DepthWarp(val outW: Int = 270, val outH: Int = 360) {
                 val ix = qx.toInt(); val iy = qy.toInt()
                 if (ix in 0 until tw && iy in 0 until th) { val k = iy * tw + ix; if (w > zbuf[k]) zbuf[k] = w }
             }
+        }
+        // Spread the "nearest surface seen at this thermal pixel" outwards (max filter): near objects are still slightly
+        // mis-registered, so without this the background just behind them picks up the near object's thermal pixels
+        // and a ghost copy of it appears ("split" objects). Wider spread = fewer ghosts, slightly larger gaps.
+        if (depth != null && ghostGuard > 0) {
+            val tmp = FloatArray(tw * th); val r = ghostGuard
+            for (y in 0 until th) for (x in 0 until tw) {                        // horizontal pass
+                var m = 0f; for (dx in -r..r) { val xx = x + dx; if (xx in 0 until tw) m = maxOf(m, zbuf[y * tw + xx]) }; tmp[y * tw + x] = m }
+            for (y in 0 until th) for (x in 0 until tw) {                        // vertical pass
+                var m = 0f; for (dy in -r..r) { val yy = y + dy; if (yy in 0 until th) m = maxOf(m, tmp[yy * tw + x]) }; zbuf[y * tw + x] = m }
         }
         val lut = palette.lut; val k = 255f / (hi - lo)
         var hidden = 0; var inside = 0
