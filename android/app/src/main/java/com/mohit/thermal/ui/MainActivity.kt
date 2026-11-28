@@ -198,6 +198,14 @@ fun ThermalScreen(thermal: ThermalController) {
         }.onFailure { toast(ctx, "Not a valid calibration.json: ${it.message}") }
     }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { camGranted = it[Manifest.permission.CAMERA] == true }
+    // Auto-update: on launch, if a newer CI build exists, download + install it right away (silent after first approval)
+    LaunchedEffect(Unit) {
+        val r = com.mohit.thermal.update.Updater.check(ctx)
+        if (r != null) {
+            if (com.mohit.thermal.update.Updater.canInstall(ctx)) com.mohit.thermal.update.Updater.install(ctx, r.apkUrl)
+            else { toast(ctx, "Update build ${r.build} available — allow installs from this app to auto-update"); com.mohit.thermal.update.Updater.openInstallPermission(ctx) }
+        }
+    }
     LaunchedEffect(Unit) { if (!camGranted) permLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)) }
     LaunchedEffect(palette) { thermal.palette = palette }
     LaunchedEffect(align.quarterTurns, align.mirror) { thermal.quarterTurns = align.quarterTurns; thermal.mirror = align.mirror }
@@ -585,7 +593,7 @@ fun ThermalScreen(thermal: ThermalController) {
         confirmButton = { TextButton({ showSettings = false }) { Text("Close") } },
         title = { Text("Thermal Fusion") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Phone: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
                 Text("Alignment is saved per phone model. Status: $status")
                 val sc = align.stereo
