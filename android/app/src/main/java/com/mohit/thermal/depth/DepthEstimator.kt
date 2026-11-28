@@ -16,6 +16,8 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /** Metric depth map: metres, row-major, [h] rows x [w] cols, covering the whole (portrait 3:4) camera frame. */
@@ -23,11 +25,15 @@ class DepthMap(val z: FloatArray, val w: Int, val h: Int)
 
 /**
  * Hybrid on-device depth:
- *  • ZipDepth (6.1M-param CNN, MIT, github.com/fabiotosi92/ZipDepth) on every depth frame, at a user-selectable
- *    resolution, on the GPU (LiteRT GPU delegate, fp16 TFLite) with ONNX-Runtime CPU fallback → relative inverse depth.
+ *  • ZipDepth (6.1M-param CNN, MIT, github.com/fabiotosi92/ZipDepth) on every depth frame at a user-selectable
+ *    resolution — GPU (LiteRT GPU delegate, fp16 TFLite; OpenCL then OpenGL, compile cache) → LiteRT CPU (XNNPACK)
+ *    → ONNX CPU — producing relative inverse depth.
  *  • Depth-Anything-V2 Metric-Indoor-Small every [ANCHOR_MS] in the background (210x280) → refits 1/Z = a·d + b.
- *    It runs on 1 thread at low priority so it never competes with the per-frame model.
- * Rate-limited to [maxFps] so the SoC doesn't heat up and throttle; buffers are reused (no per-frame garbage).
+ *
+ * Each resolution runs in its own [Engine] on its own thread (the GPU delegate is bound to the thread that created
+ * it). Switching resolution builds the new engine in the BACKGROUND — the current one keeps producing depth until the
+ * new one is ready — so a slow first-time GPU kernel compile never blanks the overlay. GPU results are remembered per
+ * (backend, resolution): a timeout at a large size never disables the GPU for smaller sizes.
  */
 class DepthEstimator(private val ctx: Context) {
     data class Res(val w: Int, val h: Int) { val label get() = "${w}×${h}"; val tag get() = "${w}x${h}" }
@@ -37,172 +43,86 @@ class DepthEstimator(private val ctx: Context) {
         private const val DA_W = 210
         private const val DA_H = 280
         private const val DA_SCALE = 0.676f
-        private const val ANCHOR_MS = 6000L        // metric-scale refresh (DA2 is heavy; scene scale changes slowly)
+        private const val ANCHOR_MS = 6000L
+        private const val GPU_COMPILE_LIMIT_MS = 300_000L      // background compile: generous, happens once (cached)
         private const val TAG = "Depth"
         private const val BASE = "https://github.com/MohitBurkule/thermal-fusion/releases/download/models-1/"
         private val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
         private val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
+        private val GPU_BACKENDS = listOf("OPENCL", "OPENGL")
     }
 
+    // ---------------- public state (read by the UI) ----------------
     val status = MutableStateFlow("missing")
     val progress = MutableStateFlow(0f)
     @Volatile var lastMs = 0L; private set
     @Volatile var backend = ""; private set
     @Volatile var backendErrors = ""; private set
     @Volatile var anchorMs = 0L; private set
-    /** Average ms of the first 20 frames after (re)loading; lets Settings show throttling ("now X vs start Y"). */
     @Volatile var startMs = 0L; private set
     @Volatile var maxFps = 10
     @Volatile var res: Res = RESOLUTIONS[1]; private set
+    /** Non-empty while a new resolution is being prepared in the background. */
+    @Volatile var switching = ""; private set
+    @Volatile var onDepth: ((DepthMap) -> Unit)? = null
 
+    // ---------------- shared ----------------
+    private val prefs = ctx.getSharedPreferences("depth_gpu", Context.MODE_PRIVATE)
     private var env: OrtEnvironment? = null
-    private var cpu: OrtSession? = null
     private var da: OrtSession? = null
-    private var gpu: org.tensorflow.lite.Interpreter? = null
-    @Volatile private var gpuTried = false           // the GPU delegate must be created on the thread that runs it
-    @Volatile private var loaded: Res? = null
-    private var cpuThreads = 4
+    private val cpuThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+    private val latest = AtomicReference<Bitmap?>(null)
+    private val signal = Object()
+    private val engines = ConcurrentHashMap<Res, Engine>()
+    @Volatile private var active: Engine? = null
+    @Volatile private var wanted: Res? = null
 
-    // reusable buffers (reallocated only when the resolution changes)
-    private var px = IntArray(0); private var chw = FloatArray(0); private var dBuf = FloatArray(0)
-    private var gpuIn: ByteBuffer = ByteBuffer.allocateDirect(4); private var gpuOut: ByteBuffer = ByteBuffer.allocateDirect(4)
-    private var scaled: Bitmap? = null
-    private val daPx = IntArray(DA_W * DA_H); private val daIn = FloatArray(3 * DA_W * DA_H)
-    private var daBmp: Bitmap? = null
+    // GPU knowledge, persisted: "ok:<backend>:<res>" / "fail:<backend>:<res>" → reason
+    private fun gpuKey(kind: String, b: String, r: Res) = "$kind:$b:${r.tag}"
+    private fun gpuOkAnywhere(b: String) = prefs.all.keys.any { it.startsWith("ok:$b:") }
+    private fun gpuFailedHere(b: String, r: Res) = prefs.contains(gpuKey("fail", b, r))
+    private fun gpuNotes() = prefs.all.filterKeys { it.startsWith("fail:") }.entries
+        .joinToString("; ") { (k, v) -> "GPU ${k.removePrefix("fail:")}: $v" }
 
     @Volatile private var a = 7.81f
     @Volatile private var b = 0.215f
     @Volatile private var lastAnchor = 0L
     @Volatile private var anchorBusy = false
-    private var lastRun = 0L
-    private var frames = 0; private var sumMs = 0L
+    private val daPx = IntArray(DA_W * DA_H); private val daIn = FloatArray(3 * DA_W * DA_H)
+    private var daBmp: Bitmap? = null
 
     private fun files(r: Res) = File(ctx.filesDir, "zipdepth_${r.tag}_float16.tflite") to File(ctx.filesDir, "zipdepth_${r.tag}.onnx")
     private val daFile = File(ctx.filesDir, "da2_metric_210x280.onnx")
 
-    /** Load (downloading if needed) the given resolution; safe to call again to switch. */
+    /** Select a resolution: downloads if needed, then builds its engine in the background; the current one keeps running. */
     fun prepare(r: Res = res) {
-        if (status.value == "downloading" || status.value == "loading") return
-        if (loaded == r && cpu != null) return
-        res = r
-        thread(name = "depth-prepare") {
+        wanted = r
+        if (active?.r == r || engines[r]?.building == true) return
+        thread(name = "depth-prepare-${r.tag}") {
             try {
                 val (tfl, onnx) = files(r)
                 listOf(tfl to "zipdepth_${r.tag}_float16.tflite", onnx to "zipdepth_${r.tag}.onnx", daFile to "da2_metric_210x280.onnx")
                     .forEachIndexed { i, (f, name) -> if (!(f.exists() && f.length() > 5_000_000)) download(BASE + name, f, i, 3) }
                 listOf("depth_anything_v2.tflite", "da2_metric_280x378.onnx").forEach { File(ctx.filesDir, it).delete() }
-                status.value = "loading"
-                val e = OrtEnvironment.getEnvironment()
-                val n = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-                fun opts(t: Int) = OrtSession.SessionOptions().apply { setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT); setIntraOpNumThreads(t) }
-                env = e; cpuThreads = n
                 synchronized(this) {
-                    cpu?.close(); cpu = e.createSession(onnx.absolutePath, opts(n))
-                    if (da == null) da = e.createSession(daFile.absolutePath, opts(1))
-                    val plane = r.w * r.h
-                    px = IntArray(plane); chw = FloatArray(3 * plane); dBuf = FloatArray(plane)
-                    gpuIn = ByteBuffer.allocateDirect(plane * 3 * 4).order(ByteOrder.nativeOrder())
-                    gpuOut = ByteBuffer.allocateDirect(plane * 4).order(ByteOrder.nativeOrder())
-                    scaled = Bitmap.createBitmap(r.w, r.h, Bitmap.Config.ARGB_8888)
-                    gpuTried = false                                 // (re)create the GPU interpreter on the camera thread
-                    frames = 0; sumMs = 0; startMs = 0
-                    loaded = r
+                    if (env == null) env = OrtEnvironment.getEnvironment()
+                    if (da == null) da = env!!.createSession(daFile.absolutePath, OrtSession.SessionOptions().apply {
+                        setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT); setIntraOpNumThreads(1) })
                 }
-                backend = "ZipDepth CPU×$n + DA2 anchor"
-                status.value = "ready"
+                if (wanted != r) return@thread                      // user picked something else meanwhile
+                Engine(r).also { engines[r] = it }.start()
+                if (active == null) status.value = "loading"
             } catch (t: Throwable) {
-                Log.e(TAG, "prepare failed", t); status.value = "error: ${t.message}"
+                Log.e(TAG, "prepare failed", t); if (active == null) status.value = "error: ${t.message}"
             }
         }
     }
 
-    /**
-     * ZipDepth via LiteRT: GPU delegate first — WITHOUT the CompatibilityList allow-list, which doesn't know the
-     * Tensor G5 PowerVR GPU yet — then LiteRT CPU with XNNPACK (much faster than ONNX Runtime for this CNN).
-     */
-    private fun tryGpu(r: Res): org.tensorflow.lite.Interpreter? {
-        gpu?.close(); gpu = null
-        val errs = mutableListOf<String>()
-        if (!gpuDisabled) for (backendName in listOf("OPENCL", "OPENGL")) {
-            if (gpuFailed.containsKey(backendName)) continue
-            try {
-                gpuStage = backendName
-                val cache = File(ctx.cacheDir, "gpu-cache").apply { mkdirs() }
-                val o = org.tensorflow.lite.gpu.GpuDelegateFactory.Options().apply {
-                    setPrecisionLossAllowed(true)
-                    setInferencePreference(org.tensorflow.lite.gpu.GpuDelegateFactory.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
-                    setForceBackend(org.tensorflow.lite.gpu.GpuDelegateFactory.Options.GpuBackend.valueOf(backendName))
-                    setSerializationParams(cache.absolutePath, "zipdepth-${r.tag}-$backendName")   // compile once, reuse
-                }
-                val it = org.tensorflow.lite.Interpreter(files(r).first, org.tensorflow.lite.Interpreter.Options().addDelegate(org.tensorflow.lite.gpu.GpuDelegate(o)))
-                gpuIn.rewind(); gpuOut.rewind(); it.run(gpuIn, gpuOut)
-                usedGpu = true; gpuBackend = backendName; backendErrors = gpuFailNote(); return it
-            } catch (t: Throwable) {
-                Log.w(TAG, "GPU $backendName failed", t); gpuFailed[backendName] = (t.cause ?: t).message?.take(100) ?: t.toString()
-            }
-        }
-        errs += gpuFailNote()
-        try {
-            val it = org.tensorflow.lite.Interpreter(files(r).first, org.tensorflow.lite.Interpreter.Options().apply { setNumThreads(cpuThreads); setUseXNNPACK(true) })
-            gpuIn.rewind(); gpuOut.rewind(); it.run(gpuIn, gpuOut)
-            usedGpu = false; backendErrors = errs.joinToString("; "); return it
-        } catch (t: Throwable) { errs += "LiteRT CPU: ${(t.cause ?: t).message?.take(80)}" }
-        backendErrors = errs.joinToString("; "); return null
-    }
-    @Volatile private var usedGpu = false
-    @Volatile var gpuBackend = ""; private set
-    @Volatile private var gpuStage = ""
-    /** Remembered GPU failures (backend → reason) so a later reload doesn't hide them. */
-    private val gpuFailed = java.util.concurrent.ConcurrentHashMap<String, String>()
-    private fun gpuFailNote() = gpuFailed.entries.joinToString("; ") { "GPU ${it.key}: ${it.value}" }
-
-    // ---- dedicated worker: the camera thread never waits on depth; a watchdog rescues a hung GPU setup ----
-    /** Called on the worker thread with each new depth map. */
-    @Volatile var onDepth: ((DepthMap) -> Unit)? = null
-    private val latest = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
-    private val signal = Object()
-    @Volatile private var generation = 0
-    @Volatile private var gpuInitStart = 0L
-    @Volatile private var gpuDisabled = false
-    private var workerStarted = false
-
-    /** Non-blocking: hand the newest camera frame to the depth worker (older pending frames are dropped). */
-    fun submit(frame: Bitmap) {
-        if (status.value != "ready" && !status.value.startsWith("loading (GPU")) return
-        latest.set(frame); synchronized(signal) { signal.notifyAll() }
-        if (!workerStarted) { workerStarted = true; startWorker(); startWatchdog() }
-    }
-
-    private fun startWorker() {
-        val gen = ++generation
-        thread(name = "depth-worker-$gen") {
-            while (gen == generation) {
-                val f = latest.getAndSet(null)
-                if (f == null) { synchronized(signal) { signal.wait(200) }; continue }
-                try { estimate(f)?.let { m -> if (gen == generation) onDepth?.invoke(m) } }
-                catch (t: Throwable) { Log.w(TAG, "depth frame failed", t); backendErrors = "depth: ${t.message?.take(80)}" }
-            }
-        }
-    }
-
-    private fun startWatchdog() = thread(name = "depth-watchdog", isDaemon = true) {
-        while (true) {
-            Thread.sleep(1000)
-            val st = gpuInitStart
-            if (st > 0 && System.currentTimeMillis() - st > 90_000) {
-                Log.w(TAG, "GPU setup ($gpuStage) hung >90 s — abandoning it, restarting worker")
-                gpuFailed[gpuStage.ifEmpty { "OPENCL" }] = "setup took >90 s (hung)"
-                gpuInitStart = 0L; gpu = null; gpuTried = false
-                if (gpuFailed.size >= 2) gpuDisabled = true                 // both backends failed → CPU only
-                backendErrors = gpuFailNote()
-                status.value = "ready"
-                startWorker()                                       // old worker is stuck in native code; ignore it
-            }
-        }
-    }
+    /** Non-blocking: hand the newest camera frame to the depth engines (older pending frames are dropped). */
+    fun submit(frame: Bitmap) { latest.set(frame); synchronized(signal) { signal.notifyAll() } }
 
     private fun download(url: String, dst: File, i: Int, n: Int) {
-        status.value = "downloading"
+        if (active == null) status.value = "downloading" else switching = "downloading ${dst.name}"
         val tmp = File(ctx.filesDir, dst.name + ".tmp")
         val c = URL(url).openConnection() as HttpURLConnection
         c.instanceFollowRedirects = true; c.connectTimeout = 20000; c.readTimeout = 60000
@@ -220,45 +140,127 @@ class DepthEstimator(private val ctx: Context) {
         tmp.renameTo(dst)
     }
 
-    /** Metric depth for an upright portrait frame, or null if not ready / rate-limited (caller keeps the last map). */
-    private fun estimate(frame: Bitmap): DepthMap? {
-        val r = loaded ?: return null; val s = cpu ?: return null; val e = env ?: return null
-        val now = System.currentTimeMillis()
-        if (now - lastRun < 1000L / maxFps.coerceAtLeast(1)) return null
-        lastRun = now
-        val t0 = System.nanoTime()
-        if (!gpuTried) {
-            gpuTried = true
-            if (!gpuDisabled) { gpuInitStart = System.currentTimeMillis(); status.value = "loading (GPU ${r.label}: compiling kernels, first run only, up to 90 s)" }
-            gpu = tryGpu(r)
-            gpuInitStart = 0L
-            if (status.value.startsWith("loading (GPU")) status.value = "ready"
-            backend = when { gpu == null -> "ZipDepth ONNX CPU×$cpuThreads"; usedGpu -> "ZipDepth GPU ($gpuBackend)"; else -> "ZipDepth LiteRT CPU×$cpuThreads (XNNPACK)" } + " ${r.label} + DA2 anchor"
-        }
-        val sb = scaled!!
-        Canvas(sb).drawBitmap(frame, null, Rect(0, 0, r.w, r.h), Paint(Paint.FILTER_BITMAP_FLAG))   // no new bitmap per frame
-        sb.getPixels(px, 0, r.w, 0, 0, r.w, r.h)
-        val plane = r.w * r.h
-        val g = gpu
-        if (g != null) {
-            gpuIn.rewind()
-            for (p in px) { gpuIn.putFloat(((p shr 16) and 0xFF) / 255f); gpuIn.putFloat(((p shr 8) and 0xFF) / 255f); gpuIn.putFloat((p and 0xFF) / 255f) }
-            gpuIn.rewind(); gpuOut.rewind(); g.run(gpuIn, gpuOut); gpuOut.rewind(); gpuOut.asFloatBuffer().get(dBuf)
-        } else {
-            for (i in 0 until plane) {
-                val p = px[i]
-                chw[i] = ((p shr 16) and 0xFF) / 255f; chw[plane + i] = ((p shr 8) and 0xFF) / 255f; chw[2 * plane + i] = (p and 0xFF) / 255f
+    /** One resolution's model + buffers, living entirely on its own thread. */
+    private inner class Engine(val r: Res) {
+        @Volatile var building = true
+        @Volatile var stopped = false
+        private val plane = r.w * r.h
+        private val px = IntArray(plane); private val chw = FloatArray(3 * plane); private val dBuf = FloatArray(plane)
+        private val gIn = ByteBuffer.allocateDirect(plane * 3 * 4).order(ByteOrder.nativeOrder())
+        private val gOut = ByteBuffer.allocateDirect(plane * 4).order(ByteOrder.nativeOrder())
+        private val scaled = Bitmap.createBitmap(r.w, r.h, Bitmap.Config.ARGB_8888)
+        private var tfl: org.tensorflow.lite.Interpreter? = null
+        private var ort: OrtSession? = null
+        var label = ""
+        private var lastRun = 0L; private var frames = 0; private var sumMs = 0L
+        @Volatile private var compileStart = 0L; @Volatile private var compileBackend = ""
+
+        fun start() {
+            thread(name = "depth-engine-${r.tag}") {
+                try { build() } catch (t: Throwable) { Log.e(TAG, "engine ${r.tag} build failed", t); building = false; return@thread }
+                building = false
+                if (wanted != r) { close(); engines.remove(r); return@thread }
+                val old = active
+                active = this; res = r; switching = ""; backend = label; startMs = 0
+                status.value = "ready"; backendErrors = gpuNotes()
+                old?.stopped = true
+                loop()
             }
-            OnnxTensor.createTensor(e, FloatBuffer.wrap(chw), longArrayOf(1, 3, r.h.toLong(), r.w.toLong())).use { inp ->
-                s.run(mapOf("image" to inp)).use { out -> (out[0] as OnnxTensor).floatBuffer.get(dBuf) }
+            thread(name = "depth-watch-${r.tag}", isDaemon = true) {         // background-compile watchdog
+                while (building) {
+                    Thread.sleep(1000)
+                    val st = compileStart
+                    if (active != null && building) switching = "preparing ${r.label}: ${compileBackend.ifEmpty { "loading" }}" +
+                        (if (st > 0) " (compiling GPU kernels, first time only… ${(System.currentTimeMillis() - st) / 1000}s)" else "")
+                    if (st > 0 && System.currentTimeMillis() - st > GPU_COMPILE_LIMIT_MS) {
+                        prefs.edit().putString(gpuKey("fail", compileBackend, r), "compile took >${GPU_COMPILE_LIMIT_MS / 60000} min").apply()
+                        Log.w(TAG, "GPU $compileBackend ${r.tag} compile >limit; restarting engine without it")
+                        stopped = true; building = false; engines.remove(r)
+                        if (wanted == r) Engine(r).also { engines[r] = it }.start()   // retry: this backend now marked failed
+                        return@thread
+                    }
+                }
             }
         }
-        if (!anchorBusy && now - lastAnchor > ANCHOR_MS) { anchorBusy = true; lastAnchor = now; anchor(frame, dBuf.copyOf(), r) }
-        val aa = a; val bb = b
-        val z = FloatArray(plane) { 1f / (aa * dBuf[it] + bb).coerceAtLeast(1f / 30f) }
-        lastMs = (System.nanoTime() - t0) / 1_000_000
-        if (frames < 20) { frames++; sumMs += lastMs; if (frames == 20) startMs = sumMs / 20 }
-        return DepthMap(z, r.w, r.h)
+
+        private fun build() {
+            val (tf, onnx) = files(r)
+            // GPU: backends known to work (anywhere) first; skip ones that failed at THIS resolution
+            val order = GPU_BACKENDS.sortedByDescending { gpuOkAnywhere(it) }
+            for (bk in order) {
+                if (gpuFailedHere(bk, r)) continue
+                try {
+                    compileBackend = bk; compileStart = System.currentTimeMillis()
+                    val cache = File(ctx.cacheDir, "gpu-cache").apply { mkdirs() }
+                    val o = org.tensorflow.lite.gpu.GpuDelegateFactory.Options().apply {
+                        setPrecisionLossAllowed(true)
+                        setInferencePreference(org.tensorflow.lite.gpu.GpuDelegateFactory.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
+                        setForceBackend(org.tensorflow.lite.gpu.GpuDelegateFactory.Options.GpuBackend.valueOf(bk))
+                        setSerializationParams(cache.absolutePath, "zipdepth-${r.tag}-$bk")
+                    }
+                    val it = org.tensorflow.lite.Interpreter(tf, org.tensorflow.lite.Interpreter.Options().addDelegate(org.tensorflow.lite.gpu.GpuDelegate(o)))
+                    gIn.rewind(); gOut.rewind(); it.run(gIn, gOut)
+                    compileStart = 0
+                    if (stopped) { it.close(); return }
+                    prefs.edit().putString(gpuKey("ok", bk, r), "ok").remove(gpuKey("fail", bk, r)).apply()
+                    tfl = it; label = "ZipDepth GPU ($bk) ${r.label} + DA2 anchor"; return
+                } catch (t: Throwable) {
+                    compileStart = 0
+                    Log.w(TAG, "GPU $bk ${r.tag} failed", t)
+                    prefs.edit().putString(gpuKey("fail", bk, r), (t.cause ?: t).message?.take(100) ?: t.toString()).apply()
+                }
+            }
+            compileBackend = "CPU"
+            try {
+                tfl = org.tensorflow.lite.Interpreter(tf, org.tensorflow.lite.Interpreter.Options().apply { setNumThreads(cpuThreads); setUseXNNPACK(true) })
+                    .also { gIn.rewind(); gOut.rewind(); it.run(gIn, gOut) }
+                label = "ZipDepth LiteRT CPU×$cpuThreads (XNNPACK) ${r.label} + DA2 anchor"; return
+            } catch (t: Throwable) { Log.w(TAG, "LiteRT CPU failed", t) }
+            ort = env!!.createSession(onnx.absolutePath, OrtSession.SessionOptions().apply {
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT); setIntraOpNumThreads(cpuThreads) })
+            label = "ZipDepth ONNX CPU×$cpuThreads ${r.label} + DA2 anchor"
+        }
+
+        private fun loop() {
+            while (!stopped) {
+                val f = latest.get()
+                val now = System.currentTimeMillis()
+                if (f == null || now - lastRun < 1000L / maxFps.coerceAtLeast(1)) {
+                    synchronized(signal) { signal.wait(30) }; continue
+                }
+                latest.compareAndSet(f, null); lastRun = now
+                try { run(f)?.let { if (!stopped) onDepth?.invoke(it) } }
+                catch (t: Throwable) { Log.w(TAG, "depth frame failed", t); backendErrors = "depth: ${t.message?.take(80)}" }
+            }
+            close()
+        }
+
+        private fun run(frame: Bitmap): DepthMap? {
+            val t0 = System.nanoTime()
+            Canvas(scaled).drawBitmap(frame, null, Rect(0, 0, r.w, r.h), Paint(Paint.FILTER_BITMAP_FLAG))
+            scaled.getPixels(px, 0, r.w, 0, 0, r.w, r.h)
+            val it = tfl
+            if (it != null) {
+                gIn.rewind()
+                for (p in px) { gIn.putFloat(((p shr 16) and 0xFF) / 255f); gIn.putFloat(((p shr 8) and 0xFF) / 255f); gIn.putFloat((p and 0xFF) / 255f) }
+                gIn.rewind(); gOut.rewind(); it.run(gIn, gOut); gOut.rewind(); gOut.asFloatBuffer().get(dBuf)
+            } else {
+                val s = ort ?: return null
+                for (i in 0 until plane) { val p = px[i]
+                    chw[i] = ((p shr 16) and 0xFF) / 255f; chw[plane + i] = ((p shr 8) and 0xFF) / 255f; chw[2 * plane + i] = (p and 0xFF) / 255f }
+                OnnxTensor.createTensor(env!!, FloatBuffer.wrap(chw), longArrayOf(1, 3, r.h.toLong(), r.w.toLong())).use { inp ->
+                    s.run(mapOf("image" to inp)).use { out -> (out[0] as OnnxTensor).floatBuffer.get(dBuf) } }
+            }
+            val now = System.currentTimeMillis()
+            if (!anchorBusy && now - lastAnchor > ANCHOR_MS) { anchorBusy = true; lastAnchor = now; anchor(frame, dBuf.copyOf(), r) }
+            val aa = a; val bb = b
+            val z = FloatArray(plane) { 1f / (aa * dBuf[it] + bb).coerceAtLeast(1f / 30f) }
+            lastMs = (System.nanoTime() - t0) / 1_000_000
+            if (frames < 20) { frames++; sumMs += lastMs; if (frames == 20) startMs = sumMs / 20 }
+            return DepthMap(z, r.w, r.h)
+        }
+
+        fun close() { runCatching { tfl?.close() }; runCatching { ort?.close() }; tfl = null; ort = null }
     }
 
     private fun anchor(frame: Bitmap, d: FloatArray, r: Res) {
@@ -269,16 +271,13 @@ class DepthEstimator(private val ctx: Context) {
             try {
                 val s = da ?: return@thread; val e = env ?: return@thread
                 val t0 = System.nanoTime(); val pl = DA_W * DA_H
-                for (i in 0 until pl) {
-                    val c = daPx[i]
+                for (i in 0 until pl) { val c = daPx[i]
                     daIn[i] = (((c shr 16) and 0xFF) / 255f - MEAN[0]) / STD[0]
                     daIn[pl + i] = (((c shr 8) and 0xFF) / 255f - MEAN[1]) / STD[1]
-                    daIn[2 * pl + i] = ((c and 0xFF) / 255f - MEAN[2]) / STD[2]
-                }
+                    daIn[2 * pl + i] = ((c and 0xFF) / 255f - MEAN[2]) / STD[2] }
                 val z = FloatArray(pl)
                 OnnxTensor.createTensor(e, FloatBuffer.wrap(daIn), longArrayOf(1, 3, DA_H.toLong(), DA_W.toLong())).use { inp ->
-                    s.run(mapOf("image" to inp)).use { out -> (out[0] as OnnxTensor).floatBuffer.get(z) }
-                }
+                    s.run(mapOf("image" to inp)).use { out -> (out[0] as OnnxTensor).floatBuffer.get(z) } }
                 var n = 0; var sx = 0.0; var sy = 0.0; var sxx = 0.0; var sxy = 0.0
                 for (yy in 4 until DA_H - 4 step 4) for (xx in 4 until DA_W - 4 step 4) {
                     val zm = z[yy * DA_W + xx] * DA_SCALE; if (zm < 0.15f || zm > 30f) continue
@@ -291,9 +290,7 @@ class DepthEstimator(private val ctx: Context) {
                     if (na > 0f) { a = 0.5f * a + 0.5f * na; b = 0.5f * b + 0.5f * nb }
                 }
                 anchorMs = (System.nanoTime() - t0) / 1_000_000
-            } catch (t: Throwable) {
-                Log.w(TAG, "anchor failed", t); backendErrors = "anchor: ${t.message?.take(80)}"
-            } finally { anchorBusy = false }
+            } catch (t: Throwable) { Log.w(TAG, "anchor failed", t) } finally { anchorBusy = false }
         }
     }
 }

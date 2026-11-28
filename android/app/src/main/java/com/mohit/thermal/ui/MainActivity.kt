@@ -179,7 +179,7 @@ fun ThermalScreen(thermal: ThermalController) {
     LaunchedEffect(depthFps) { depthEst.maxFps = depthFps }
     LaunchedEffect(Unit) { depthEst.onDepth = { m -> depthMap.set(m); depthVersion.value++ } }
     val depthActive = remember { java.util.concurrent.atomic.AtomicBoolean(false) }   // read by the camera thread
-    LaunchedEffect(depthOn, depthStatus) { depthActive.set(depthOn && (depthStatus == "ready" || depthStatus.startsWith("loading (GPU"))); if (!depthOn) depthMap.set(null) }
+    LaunchedEffect(depthOn) { depthActive.set(depthOn); if (!depthOn) depthMap.set(null) }
     var box by remember { mutableStateOf(IntSize.Zero) }
     var spot by remember { mutableStateOf<Offset?>(null) }
     var recording by remember { mutableStateOf<Recording?>(null) }
@@ -611,6 +611,7 @@ fun ThermalScreen(thermal: ThermalController) {
                 @Suppress("UNUSED_EXPRESSION") tick
                 Text("Depth model: $depthStatus" + (if (depthStatus == "ready") " · ${depthEst.backend} · ${depthEst.lastMs} ms/frame (metre-scale refresh ${depthEst.anchorMs} ms every 6 s)" else "") +
                      (if (depthStatus == "ready") " · hidden ${(warp.hiddenFraction * 100).roundToInt()}%" else ""))
+                if (depthEst.switching.isNotEmpty()) Text("Switching in the background (current depth keeps running): ${depthEst.switching}", fontSize = 12.sp)
                 if (depthEst.startMs > 0) Text("Depth now ${depthEst.lastMs} ms vs ${depthEst.startMs} ms at start" +
                     (if (depthEst.lastMs > depthEst.startMs * 1.5) " — slowing (phone heating up?) → lower resolution or rate" else ""), fontSize = 12.sp)
                 Text("Depth resolution (higher = sharper, slower):", fontSize = 13.sp)
