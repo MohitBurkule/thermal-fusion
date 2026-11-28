@@ -399,6 +399,7 @@ fun ThermalScreen(thermal: ThermalController) {
                 color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f),
             )
             if (tv.bitmap != null) Text("%.0f fps".format(tv.fps), color = Color.Gray, fontSize = 12.sp)
+            else TextButton({ thermal.reconnect() }) { Text("Connect") }
             IconButton(onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "Settings", tint = Color.White) }
         }
 

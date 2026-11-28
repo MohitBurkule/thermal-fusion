@@ -66,6 +66,13 @@ class ThermalController(private val ctx: Context) {
         close(null)
     }
 
+    /** Retry after a denied permission / unplug: find the thermal camera again and ask for permission. */
+    fun reconnect() {
+        val dev = usb.deviceList.values.firstOrNull(HikThermalCamera::isThermal)
+        if (dev == null) { status.value = "Thermal camera not found — plug it into the USB-C port"; return }
+        if (cam == null) connect(dev)
+    }
+
     fun connect(dev: UsbDevice) {
         if (!HikThermalCamera.isThermal(dev) || cam != null) return
         if (usb.hasPermission(dev)) { open(dev); return }
