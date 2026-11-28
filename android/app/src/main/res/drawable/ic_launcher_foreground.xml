@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive icon foreground: heat blob (iron palette) + spot-measurement crosshair. Safe zone = central 66dp. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M54,26a28,28 0,1 1,0 56a28,28 0,1 1,0 -56z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="radial" android:centerX="54" android:centerY="54" android:gradientRadius="28">
+                <item android:offset="0" android:color="#FFFFF6B0" />
+                <item android:offset="0.25" android:color="#FFFBB61A" />
+                <item android:offset="0.55" android:color="#FFE04B2B" />
+                <item android:offset="0.8" android:color="#FF8A1B8C" />
+                <item android:offset="1" android:color="#002A0A6B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2.5" android:strokeLineCap="round"
+        android:pathData="M54,36v10M54,62v10M36,54h10M62,54h10" />
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2.5"
+        android:pathData="M54,49a5,5 0,1 1,0 10a5,5 0,1 1,0 -10z" />
+</vector>
