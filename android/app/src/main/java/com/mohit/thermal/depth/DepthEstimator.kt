@@ -48,6 +48,8 @@ class DepthEstimator(private val ctx: Context) {
     private val zipFile = File(ctx.filesDir, "zipdepth_288x384.onnx")
     private val zipTflite = File(ctx.filesDir, "zipdepth_288x384_float16.tflite")
     private var gpu: org.tensorflow.lite.Interpreter? = null          // ZipDepth on the GPU (LiteRT GPU delegate)
+    @Volatile private var gpuTried = false                         // GPU delegate must live on the thread that runs it
+    private var cpuThreads = 4
     private val gpuIn = ByteBuffer.allocateDirect(W * H * 3 * 4).order(ByteOrder.nativeOrder())
     private val gpuOut = ByteBuffer.allocateDirect(W * H * 4).order(ByteOrder.nativeOrder())
     private val daFile = File(ctx.filesDir, "da2_metric_210x280.onnx")
@@ -79,8 +81,8 @@ class DepthEstimator(private val ctx: Context) {
                 env = e
                 zip = e.createSession(zipFile.absolutePath, opts(n))
                 da = e.createSession(daFile.absolutePath, opts(2))      // background anchor: leave cores for ZipDepth
-                gpu = tryGpu()
-                backend = (if (gpu != null) "ZipDepth GPU" else "ZipDepth CPU×$n") + " + DA2 anchor"
+                cpuThreads = n
+                backend = "ZipDepth CPU×$n + DA2 anchor"          // GPU is set up on the camera thread (first frame)
                 status.value = "ready"
             } catch (t: Throwable) {
                 Log.e(TAG, "prepare failed", t); status.value = "error: ${t.message}"
@@ -127,6 +129,10 @@ class DepthEstimator(private val ctx: Context) {
         val bmp = Bitmap.createScaledBitmap(frame, W, H, true)
         bmp.getPixels(px, 0, W, 0, 0, W, H)
         val plane = W * H
+        if (!gpuTried) {
+            gpuTried = true; gpu = tryGpu()
+            backend = (if (gpu != null) "ZipDepth GPU" else "ZipDepth CPU×$cpuThreads") + " + DA2 anchor"
+        }
         val g = gpu
         val d: FloatArray = if (g != null) {
             gpuIn.rewind()                                          // NHWC, plain 0..1 RGB (normalised inside the model)
